@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GitDesk
+Comment=Review and commit changes in Git repositories
+Exec=gitdesk %f
+Icon=io.github.Jarvis095.GitDesk
+StartupWMClass=io.github.Jarvis095.GitDesk
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=Git;GitHub;diff;commit;branches;

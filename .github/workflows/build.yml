@@ -1,0 +1,109 @@
+name: Desktop builds
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake desktop-file-utils libclang-dev libfontconfig1-dev libfreetype-dev libssl-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config rpm
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Locate Windows SDK and Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $compiler = foreach ($arch in (@($hostArch, 'x64', 'x86') | Select-Object -Unique)) {
+            Get-ChildItem "$sdk/*/$arch/fxc.exe" | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          }
+          $compiler = $compiler | Select-Object -First 1
+          if (!$compiler) { throw 'Install the Windows SDK shader compiler (fxc.exe).' }
+          "GPUI_FXC_PATH=$($compiler.FullName)" >> $env:GITHUB_ENV
+          if (!(Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe") -and !(Test-Path "$env:ProgramFiles/Inno Setup 6/ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Locate macOS Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then xcodebuild -downloadComponent MetalToolchain; fi
+      - name: Select stable Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+      - name: Build and test GitDesk
+        shell: bash
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          cargo test --locked --release --target "$TARGET"
+      - name: Package native installers
+        shell: bash
+        run: python3 packaging/package.py "$TARGET"
+      - name: Verify Linux package contents
+        if: runner.os == 'Linux'
+        run: |
+          dpkg-deb --field dist/*.deb Package Architecture
+          dpkg-deb --contents dist/*.deb > "$RUNNER_TEMP/deb-files"
+          rpm -qpl dist/*.rpm > "$RUNNER_TEMP/rpm-files"
+          tar --zstd -tf dist/*.pkg.tar.zst > "$RUNNER_TEMP/arch-files"
+          for list in "$RUNNER_TEMP"/{deb,rpm,arch}-files; do
+            grep -F 'usr/bin/gitdesk' "$list"
+            grep -F 'applications/io.github.Jarvis095.GitDesk.desktop' "$list"
+          done
+      - name: Verify Windows installer and Start menu
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem -Path 'dist/*-setup.exe').FullName
+          $install = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait -PassThru
+          if ($install.ExitCode) { throw "Setup exited $($install.ExitCode)" }
+          $programs = [Environment]::GetFolderPath('Programs')
+          $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+          $exe = "$env:LOCALAPPDATA/Programs/GitDesk/gitdesk.exe"
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($link in @("$programs/GitDesk.lnk", "$desktop/GitDesk.lnk")) {
+            if (!(Test-Path $link) -or $shell.CreateShortcut($link).TargetPath -ne [IO.Path]::GetFullPath($exe)) { throw "Invalid launcher: $link" }
+          }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash "target/$env:TARGET/release/gitdesk.exe").Hash) { throw 'Installed binary mismatch' }
+          $uninstall = Start-Process "$env:LOCALAPPDATA/Programs/GitDesk/unins000.exe" -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
+          if ($uninstall.ExitCode -or (Test-Path "$programs/GitDesk.lnk")) { throw 'Uninstall failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error

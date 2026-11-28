@@ -1,0 +1,32 @@
+name: gitdesk
+arch: ${PACKAGE_ARCH}
+platform: linux
+version: ${APP_VERSION}
+maintainer: Jarvis095 <Jarvis095@users.noreply.github.com>
+homepage: https://github.com/Jarvis095/GitDesk
+description: An independent take on GitHub Desktop made in Rust with Zed's GPUI.
+license: MIT
+section: devel
+priority: optional
+contents:
+  - src: ${BINARY_PATH}
+    dst: /usr/bin/gitdesk
+    file_info:
+      mode: 0755
+  - src: packaging/io.github.Jarvis095.GitDesk.desktop
+    dst: /usr/share/applications/io.github.Jarvis095.GitDesk.desktop
+  - src: packaging/gitdesk.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.Jarvis095.GitDesk.png
+  - src: LICENSE
+    dst: /usr/share/licenses/gitdesk/LICENSE
+  - src: assets/InstrumentSans-OFL.txt
+    dst: /usr/share/licenses/gitdesk/InstrumentSans-OFL.txt
+  - src: target/ThirdPartyNotices.txt
+    dst: /usr/share/licenses/gitdesk/ThirdPartyNotices.txt
+overrides:
+  deb:
+    depends: [git, libc6 (>= 2.39), libstdc++6, libfontconfig1, libfreetype6, libxcb1, libxkbcommon-x11-0, libx11-xcb1, libwayland-client0, libvulkan1]
+  rpm:
+    depends: [git, glibc >= 2.39, libstdc++, fontconfig, freetype, libxcb, libxkbcommon-x11, libX11-xcb, libwayland-client, vulkan-loader]
+  archlinux:
+    depends: [git, glibc, gcc-libs, fontconfig, freetype2, libxcb, libxkbcommon-x11, libx11, wayland, vulkan-icd-loader]
