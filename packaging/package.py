@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+from string import Template
 import subprocess
 import sys
 import tempfile
@@ -108,13 +109,17 @@ def macos(binary, arch, version, notices):
 
 
 def linux(binary, arch, version):
-    env = dict(os.environ, APP_VERSION=version, PACKAGE_ARCH="amd64" if arch == "x86_64" else "arm64",
-               BINARY_PATH=str(binary))
     run("desktop-file-validate", "packaging/io.github.Jarvis095.GitDesk.desktop")
+    manifest = Template((ROOT / "packaging/nfpm.yml").read_text(encoding="utf-8"))
+    config = ROOT / "target/nfpm.yml"
+    config.write_text(manifest.substitute(
+        APP_VERSION=version,
+        PACKAGE_ARCH="amd64" if arch == "x86_64" else "arm64",
+        BINARY_PATH=binary.relative_to(ROOT).as_posix(),
+    ), encoding="utf-8")
     for package_type, extension in (("deb", "deb"), ("rpm", "rpm"), ("archlinux", "pkg.tar.zst")):
         output = DIST / f"gitdesk-linux-{arch}.{extension}"
-        run("nfpm", "package", "--config", "packaging/nfpm.yml", "--packager", package_type,
-            "--target", output, env=env)
+        run("nfpm", "package", "--config", config, "--packager", package_type, "--target", output)
 
 
 def main():

@@ -74,6 +74,15 @@ jobs:
       - name: Package native installers
         shell: bash
         run: python3 packaging/package.py "$TARGET"
+      - name: Verify macOS Applications install
+        if: runner.os == 'macOS'
+        run: |
+          for package in dist/*.pkg; do sudo installer -pkg "$package" -target /; done
+          app=/Applications/GitDesk.app
+          test -x "$app/Contents/MacOS/gitdesk"
+          test "$(lipo -archs "$app/Contents/MacOS/gitdesk")" = "$(uname -m)"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = io.github.Jarvis095.GitDesk
+          codesign --verify --strict "$app"
       - name: Verify Linux package contents
         if: runner.os == 'Linux'
         run: |
@@ -85,6 +94,10 @@ jobs:
             grep -F 'usr/bin/gitdesk' "$list"
             grep -F 'applications/io.github.Jarvis095.GitDesk.desktop' "$list"
           done
+          sudo apt-get install -y ./dist/*.deb
+          cmp /usr/bin/gitdesk "target/$TARGET/release/gitdesk"
+          desktop-file-validate /usr/share/applications/io.github.Jarvis095.GitDesk.desktop
+          test -r /usr/share/icons/hicolor/256x256/apps/io.github.Jarvis095.GitDesk.png
       - name: Verify Windows installer and Start menu
         if: runner.os == 'Windows'
         shell: pwsh

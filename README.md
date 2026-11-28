@@ -19,7 +19,7 @@ Download the installer matching your operating system and processor from the [la
 
 Linux packages can also be installed from the download directory with `sudo apt install ./gitdesk-linux-x86_64.deb`, `sudo dnf install ./gitdesk-linux-x86_64.rpm`, or `sudo pacman -U ./gitdesk-linux-x86_64.pkg.tar.zst`. On ARM64, use the file with `arm64` in its name.
 
-Windows setup is unsigned and the macOS installer is unnotarized. Download from this repository’s release page and compare the file’s SHA-256 with the published checksums.
+Linux packages target glibc 2.39 or newer. Windows setup is unsigned and the macOS installer is unnotarized. Download from this repository’s release page and compare the file’s SHA-256 with the published checksums.
 
 ## First commit
 
