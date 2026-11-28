@@ -120,3 +120,43 @@ jobs:
           name: installers-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  sign:
+    name: Sign release installers
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: installers
+          merge-multiple: true
+      - name: Create installer checksums
+        working-directory: installers
+        run: |
+          export LC_ALL=C
+          sha256sum gitdesk-* > SHA256SUMS.txt
+      - name: Sign installers and checksums using Sigstore
+        id: sign
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: installers/*
+      - name: Collect the verification bundle
+        env:
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: |
+          mkdir verification
+          cp "$BUNDLE" verification/gitdesk.sigstore.json
+          cp installers/SHA256SUMS.txt verification/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-verification
+          path: verification/*
+          if-no-files-found: error
