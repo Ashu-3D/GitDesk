@@ -24,3 +24,7 @@ incremental = false
 
 [profile.release]
 strip = "debuginfo"
+
+# zed-async-tar still requires xattr 0.2, which uses a removed Linux libc constant.
+[patch.crates-io]
+xattr = { path = "compat/xattr" }
