@@ -267,6 +267,11 @@ fn result(output: Output, program: &str) -> Result<String> {
 fn git_process(directory: &Path) -> Command {
     let mut command = process("git", directory);
     command.args(["--no-pager", "--literal-pathspecs"]);
+    // Git for Windows stops at 260 characters unless told otherwise, and then cannot create
+    // or even see a file whose path is longer.
+    if cfg!(windows) {
+        command.args(["-c", "core.longpaths=true"]);
+    }
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
 }
@@ -738,7 +743,7 @@ pub fn feed(mut command: Command, program: &str, input: &str) -> Result<String> 
 }
 
 fn apply_patch(root: &Path, patch: &str, mode: &str) -> Result<String> {
-    let mut command = process("git", root);
+    let mut command = git_process(root);
     command.args(["apply", mode, "--whitespace=nowarn", "-"]);
     feed(command, "git", patch)
 }
@@ -1309,6 +1314,28 @@ mod changed_files_tests {
         git(&["rm", "--quiet", "--", "kept.txt"]).unwrap();
         super::discard_staged(&root, &[change("kept.txt", 'D', ' ')]).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "first\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_with_a_path_past_260_characters_is_restored() {
+        let root = repository("long", "kept.txt", "first
+");
+        let git = |args: &[&str]| super::git(&root, args).unwrap();
+        let path = ["a", "b", "c", "d"].map(|part| part.repeat(60)).join("/") + "/file.txt";
+        let blob = git(&["hash-object", "-w", "--", "kept.txt"]);
+        let entry = format!("100644,{},{path}", blob.trim());
+        git(&["update-index", "--add", "--cacheinfo", &entry]);
+        git(&["commit", "--quiet", "-m", "Long"]);
+        let file = super::FileChange {
+            path: path.clone(),
+            index: ' ',
+            work_tree: 'D',
+        };
+        super::discard(&root, &[file]).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(&path)).unwrap(), "first
+");
+        assert_eq!(git(&["status", "--porcelain"]), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 
