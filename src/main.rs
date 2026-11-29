@@ -1710,8 +1710,14 @@ impl GitDesk {
             let result = work.await;
             let _ = view.update(cx, |app, cx| {
                 app.sync_task = None;
-                let Ok((snapshot, diff, working)) = result else {
-                    return;
+                let (snapshot, diff, working) = match result {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        if !app.busy && app.generation == generation {
+                            app.report(error, true, cx);
+                        }
+                        return;
+                    }
                 };
                 if app.busy
                     || app.generation != generation

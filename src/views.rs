@@ -2549,32 +2549,42 @@ impl GitDesk {
                                 .py_1()
                                 .pr_2()
                                 .child(section(label, cx).py_0())
-                                .child(self.git_button(
-                                id,
-                                if id == "conflict-current" {
-                                    "Use this side"
-                                } else {
-                                    "Use incoming side"
-                                },
-                                words(&[
-                                    "checkout",
-                                    if id == "conflict-current" {
-                                        "--ours"
-                                    } else {
-                                        "--theirs"
-                                    },
-                                    "--",
-                                    &file.path,
-                                ]),
-                                Some(if id == "conflict-current" {
-                                    "Replace the file with this side's version? Edits you made to it are lost."
-                                } else {
-                                    "Replace the file with the incoming version? Edits you made to it are lost."
+                                .child({
+                                    let incoming = id != "conflict-current";
+                                    let path = file.path.clone();
+                                    self.action(
+                                        id,
+                                        if incoming {
+                                            "Use incoming side"
+                                        } else {
+                                            "Use this side"
+                                        },
+                                        false,
+                                        false,
+                                        cx,
+                                        move |app, w, cx| {
+                                            let path = path.clone();
+                                            app.ask(
+                                                if incoming {
+                                                    "Replace the file with the incoming version?"
+                                                } else {
+                                                    "Replace the file with this side's version?"
+                                                },
+                                                "Edits you made to it are lost. If that side deleted the file, the file is removed.",
+                                                "Replace",
+                                                w,
+                                                cx,
+                                                move |app, w, cx| {
+                                                    app.mutate("Resolving the file…", w, cx, move |root| {
+                                                        git::take_side(root, &path, incoming)
+                                                    })
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .small()
+                                    .h(px(26.))
                                 }),
-                                cx,
-                            )
-                            .small()
-                            .h(px(26.))),
                         )
                         .child(self.conflict_pane(usize::from(id != "conflict-current"), cx))
                         })),
@@ -3246,7 +3256,10 @@ impl GitDesk {
             .vertical_scrollbar(&self.history_scroll);
         let mut actions = row().gap_2();
         if let Some(sha) = &self.history_id {
-            let can_undo = repo.commits.first().is_some_and(|c| c.id == *sha)
+            let can_undo = repo
+                .commits
+                .first()
+                .is_some_and(|c| c.id == *sha && !c.parents.is_empty())
                 && (repo.upstream.is_empty() || repo.ahead > 0);
             actions = actions.child(self.menu("commit-actions", "Commit actions", cx, || {
                 let (copy, tag, branch, github) = (sha.clone(), sha.clone(), sha.clone(), sha.clone());
@@ -5065,6 +5078,21 @@ impl Render for GitDesk {
                     )),
             )
             .children(self.transfer_meter(cx))
+            // A fetch, pull, push or clone waits on the network for as long as it takes.
+            .children(self.meter.is_some().then(|| {
+                Button::new("cancel-transfer")
+                    .custom(outline_style(cx))
+                    .label("Cancel")
+                    // Named in full: a dialog on screen has a Cancel of its own.
+                    .named("Cancel transfer")
+                    .small()
+                    .h(px(22.))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.background_executor()
+                            .spawn(async { git::cancel() })
+                            .detach()
+                    }))
+            }))
             .children(route.map(|route| {
                 div()
                     .flex_shrink_0()

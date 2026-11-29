@@ -300,18 +300,46 @@ fn transfer_line(line: &[u8]) -> Option<Transfer> {
     (!text.is_empty()).then_some(Transfer { text, percent })
 }
 
+/// The process id of the transfer that is running, so the window can stop it. The window
+/// runs one job at a time, so there is never more than one.
+static TRANSFER: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<u32>> {
+    TRANSFER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Stops the running transfer, if there is one. `transfer` then answers "Cancelled."
+pub fn cancel() {
+    let Some(id) = running().take() else {
+        return;
+    };
+    // Git leaves the network to helper programs that keep waiting after Git itself is gone,
+    // so they are ended with it: its process tree on Windows, its process group elsewhere.
+    let (program, args) = if cfg!(windows) {
+        ("taskkill", vec!["/T".into(), "/F".into(), "/PID".into(), id.to_string()])
+    } else {
+        ("kill", vec!["--".into(), format!("-{id}")])
+    };
+    let _ = process(program, &std::env::temp_dir()).args(args).output();
+}
+
 /// Runs a Git command that talks to a remote, publishing each progress report as it arrives.
 /// `args` must include `--progress`, because Git stays quiet when no terminal is attached.
 pub fn transfer(root: &Path, args: &[&str], progress: &Progress) -> Result<String> {
-    let mut child = git_process(root)
+    let mut command = git_process(root);
+    // Its own process group, which is what `cancel` ends.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start git. {error}"))?;
+    *running() = Some(child.id());
     let mut stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    std::thread::scope(|scope| {
+    let outcome = std::thread::scope(|scope| {
         let output = scope.spawn(move || {
             let mut bytes = Vec::new();
             stdout.read_to_end(&mut bytes).map(|_| bytes)
@@ -349,7 +377,12 @@ pub fn transfer(root: &Path, args: &[&str], progress: &Progress) -> Result<Strin
             },
             "git",
         )
-    })
+    });
+    // `cancel` empties the slot before it stops Git.
+    if running().take().is_none() {
+        return Err("Cancelled.".into());
+    }
+    outcome
 }
 
 pub fn run(program: &str, directory: &Path, args: &[&str]) -> Result<String> {
@@ -379,22 +412,22 @@ fn lines(output: String) -> Vec<String> {
         .collect()
 }
 
-fn ref_list(root: &Path, namespace: &str) -> Result<Vec<String>> {
-    let output = git(
-        root,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short)%09%(symref)",
-            namespace,
-        ],
-    )?;
-    Ok(lines(output)
-        .into_iter()
-        .filter_map(|line| {
-            let (name, symbolic) = line.split_once('\t')?;
-            symbolic.is_empty().then(|| name.to_owned())
-        })
-        .collect())
+/// Local branches, remote branches and tags by short name, read in one Git call. Symbolic
+/// refs such as `origin/HEAD` are left out.
+fn ref_lists(root: &Path) -> Result<[Vec<String>; 3]> {
+    const SPACES: [&str; 3] = ["refs/heads/", "refs/remotes/", "refs/tags/"];
+    let format = "--format=%(refname)%09%(refname:short)%09%(symref)";
+    let output = git(root, &[&["for-each-ref", format][..], &SPACES].concat())?;
+    let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        if let (Some(full), Some(name), Some("")) = (fields.next(), fields.next(), fields.next())
+            && let Some(space) = SPACES.iter().position(|space| full.starts_with(space))
+        {
+            lists[space].push(name.to_owned());
+        }
+    }
+    Ok(lists)
 }
 
 fn worktree_status(output: &str) -> Vec<FileChange> {
@@ -413,21 +446,23 @@ fn worktree_status(output: &str) -> Vec<FileChange> {
 }
 
 fn operation(root: &Path) -> Option<&'static str> {
-    [
-        "rebase-merge",
-        "rebase-apply",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-    ]
-    .into_iter()
-    .zip(["Rebase", "Rebase", "Merge", "Cherry-pick", "Revert"])
-    .find_map(|(marker, label)| {
-        let location = git(root, &["rev-parse", "--git-path", marker]).ok()?;
-        root.join(location.trim_end_matches(['\r', '\n']))
-            .exists()
-            .then_some(label)
-    })
+    const STATES: [(&str, &str); 5] = [
+        ("rebase-merge", "Rebase"),
+        ("rebase-apply", "Rebase"),
+        ("MERGE_HEAD", "Merge"),
+        ("CHERRY_PICK_HEAD", "Cherry-pick"),
+        ("REVERT_HEAD", "Revert"),
+    ];
+    // One Git call answers with a line for each marker, in the order asked.
+    let mut args = vec!["rev-parse"];
+    for (marker, _) in STATES {
+        args.extend(["--git-path", marker]);
+    }
+    let locations = git(root, &args).ok()?;
+    locations
+        .lines()
+        .zip(STATES)
+        .find_map(|(location, (_, label))| root.join(location).exists().then_some(label))
 }
 
 fn display_remote(remote: &str) -> String {
@@ -538,6 +573,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     } else {
         HashSet::new()
     };
+    let [local, remote, tags] = ref_lists(&root)?;
     Ok(Snapshot {
         branch,
         upstream,
@@ -550,9 +586,9 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
         stashes,
         files,
         unpushed,
-        local: ref_list(&root, "refs/heads")?,
-        remote: ref_list(&root, "refs/remotes")?,
-        tags: ref_list(&root, "refs/tags")?,
+        local,
+        remote,
+        tags,
         worktrees: lines(git(&root, &["worktree", "list", "--porcelain"])?)
             .into_iter()
             .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
@@ -644,7 +680,16 @@ pub fn preview(root: &Path, args: &[&str]) -> Result<Preview> {
 }
 
 pub fn diff(root: &Path, file: &FileChange, staged: bool, whitespace: bool) -> Result<Preview> {
-    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+    // Hunks and lines are staged by applying this text, which needs the usual a/ and b/
+    // before each path whatever `diff.noprefix` and its relatives say.
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
     if whitespace {
         args.push("--ignore-all-space");
     }
@@ -895,15 +940,33 @@ pub fn push_current(root: &Path, force: bool, progress: &Progress) -> Result<Str
     }
 }
 
+/// Whether `git ls-files --unmerged -z` lists a version of the file for this side: stage 2
+/// is the current branch, stage 3 the incoming one.
+fn has_side(stages: &str, stage: u8) -> bool {
+    let suffix = format!(" {stage}");
+    stages.split_terminator('\0').any(|entry| {
+        entry
+            .split_once('\t')
+            .is_some_and(|(header, _)| header.ends_with(&suffix))
+    })
+}
+
+/// Makes a conflicted file what one side has. A side that deleted the file has no version
+/// to check out, so taking it removes the file.
+pub fn take_side(root: &Path, path: &str, incoming: bool) -> Result<String> {
+    let stages = git(root, &["ls-files", "--unmerged", "-z", "--", path])?;
+    if has_side(&stages, if incoming { 3 } else { 2 }) {
+        let side = if incoming { "--theirs" } else { "--ours" };
+        git(root, &["checkout", side, "--", path])
+    } else {
+        git(root, &["rm", "--quiet", "--", path])
+    }
+}
+
 pub fn conflict_sides(root: &Path, path: &str) -> Result<(String, String)> {
     let stages = git(root, &["ls-files", "--unmerged", "-z", "--", path])?;
     let load = |stage: u8| -> Result<String> {
-        let suffix = format!(" {stage}");
-        if !stages.split_terminator('\0').any(|entry| {
-            entry
-                .split_once('\t')
-                .is_some_and(|(header, _)| header.ends_with(&suffix))
-        }) {
+        if !has_side(&stages, stage) {
             return Ok("This side deleted the file.".into());
         }
         preview(root, &["show", &format!(":{stage}:{path}")])
@@ -1129,6 +1192,103 @@ mod changed_files_tests {
         assert!(root.join("copy").join("file.txt").is_file());
         assert!(super::latest(&progress).is_some());
         assert!(clone("missing", "none").unwrap_err().contains("missing"));
+
+        // A server that accepts the connection and never answers: the transfer waits for
+        // good, until it is cancelled.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/none.git", silent.local_addr().unwrap());
+        let (done, waiting) = std::sync::mpsc::channel();
+        let (folder, progress) = (root.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let args = ["clone", "--progress", "--", &address, "stuck"];
+            let _ = done.send(super::transfer(&folder, &args, &progress));
+        });
+        // Long enough for Git to hand the connection to its helper program.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        super::cancel();
+        let ended = waiting.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(ended.expect("the transfer did not stop"), Err("Cancelled.".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A new repository that can commit, with one committed file.
+    fn repository(name: &str, file: &str, text: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("gitdesk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(file), text).unwrap();
+        for args in [
+            &["init", "--quiet", "--initial-branch=main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.autocrlf", "false"],
+            &["add", "--", file],
+            &["commit", "--quiet", "-m", "First"],
+        ] {
+            super::git(&root, args).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn one_line_is_staged_alone_whatever_prefix_the_user_set() {
+        let root = repository("line", "notes.txt", "a\nb\nc\n");
+        super::git(&root, &["config", "diff.noprefix", "true"]).unwrap();
+        std::fs::write(root.join("notes.txt"), "a\nB\nc\nd\n").unwrap();
+        let file = super::FileChange {
+            path: "notes.txt".into(),
+            index: ' ',
+            work_tree: 'M',
+        };
+        let diff = super::diff(&root, &file, false, false).unwrap().text;
+        let (header, hunk) = diff.split_at(diff.find("@@").unwrap());
+        // The hunk reads " a", "-b", "+B", " c", "+d"; the last line is the one staged.
+        let patch = super::line_patch(header, hunk, 4).unwrap();
+        super::stage_patch(&root, &patch).unwrap();
+        let staged = super::git(&root, &["show", ":notes.txt"]).unwrap();
+        assert_eq!(staged, "a\nb\nc\nd\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discarding_deletes_new_files_and_keeps_what_is_staged() {
+        let root = repository("discard", "kept.txt", "first\n");
+        std::fs::write(root.join("kept.txt"), "staged\n").unwrap();
+        super::git(&root, &["add", "--", "kept.txt"]).unwrap();
+        std::fs::write(root.join("kept.txt"), "edited\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        std::fs::write(root.join("other.txt"), "not chosen\n").unwrap();
+        let change = |path: &str, index, work_tree| super::FileChange {
+            path: path.into(),
+            index,
+            work_tree,
+        };
+        super::discard(&root, &[change("kept.txt", 'M', 'M'), change("new.txt", '?', '?')]).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "staged\n");
+        assert!(!root.join("new.txt").exists());
+        assert!(root.join("other.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn taking_the_side_that_deleted_a_file_removes_it() {
+        let root = repository("sides", "file.txt", "first\n");
+        let git = |args: &[&str]| super::git(&root, args);
+        git(&["switch", "--quiet", "-c", "removal"]).unwrap();
+        git(&["rm", "--quiet", "--", "file.txt"]).unwrap();
+        git(&["commit", "--quiet", "-m", "Remove"]).unwrap();
+        git(&["switch", "--quiet", "main"]).unwrap();
+        std::fs::write(root.join("file.txt"), "changed\n").unwrap();
+        git(&["commit", "--quiet", "-am", "Change"]).unwrap();
+        assert!(git(&["merge", "removal"]).is_err());
+        // The current branch has a version, and taking it leaves the conflict to be marked.
+        super::take_side(&root, "file.txt", false).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("file.txt")).unwrap(), "changed\n");
+        // The incoming branch deleted the file.
+        super::take_side(&root, "file.txt", true).unwrap();
+        assert!(!root.join("file.txt").exists());
+        assert_eq!(git(&["status", "--porcelain"]).unwrap(), "D  file.txt\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 
