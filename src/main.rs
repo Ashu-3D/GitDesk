@@ -405,6 +405,18 @@ enum CloneSource {
     Url,
 }
 
+/// A question the confirmation dialog is waiting on.
+struct Confirm {
+    message: String,
+    detail: String,
+    accept: String,
+    /// The repository the question was asked about; the answer is dropped if another is open.
+    root: Option<PathBuf>,
+    /// Where focus was, so it goes back there when the dialog closes.
+    back: Option<FocusHandle>,
+    then: Box<dyn FnOnce(&mut GitDesk, &mut Window, &mut Context<GitDesk>)>,
+}
+
 struct GitDesk {
     page: Page,
     repo: Option<git::Snapshot>,
@@ -462,6 +474,8 @@ struct GitDesk {
     show_branch_tools: bool,
     form_launcher: Option<FocusHandle>,
     dialog_focus: FocusHandle,
+    confirm: Option<Confirm>,
+    confirm_focus: FocusHandle,
     /// Held by the whole window, so keys such as Tab reach it when no control has focus.
     window_focus: FocusHandle,
     whitespace: bool,
@@ -499,6 +513,17 @@ impl GitDesk {
             cx.defer_in(window, |app, window, cx| {
                 if !app.menu_focus.contains_focused(window, cx) {
                     app.close_menu(window, cx);
+                }
+            });
+        })
+        .detach();
+        // The confirmation dialog takes focus on its frame, then hands it to Cancel, so Enter
+        // on a question that was not read loses nothing.
+        let confirm_focus = cx.focus_handle();
+        cx.on_focus_in(&confirm_focus, window, |_, window, cx| {
+            cx.defer_in(window, |app, window, cx| {
+                if app.confirm_focus.is_focused(window) {
+                    views::step_focus(&app.confirm_focus, false, window, cx);
                 }
             });
         })
@@ -620,6 +645,8 @@ impl GitDesk {
             show_branch_tools: false,
             form_launcher: None,
             dialog_focus: cx.focus_handle(),
+            confirm: None,
+            confirm_focus,
             window_focus: cx.focus_handle(),
             whitespace: false,
             busy: false,
@@ -1426,24 +1453,30 @@ impl GitDesk {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let expected = self.root();
-        let choice = window.prompt(
-            PromptLevel::Warning,
-            message,
-            Some(detail),
-            &["Cancel", accept],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            if let Ok(1) = choice.await {
-                let _ = view.update_in(cx, |app, window, cx| {
-                    if app.root() == expected {
-                        then(app, window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
+        self.confirm = Some(Confirm {
+            message: message.into(),
+            detail: detail.into(),
+            accept: accept.into(),
+            root: self.root(),
+            back: window.focused(cx),
+            then: Box::new(then),
+        });
+        self.confirm_focus.focus(window);
+        cx.notify();
+    }
+
+    /// Closes the confirmation dialog and, on a yes, runs what it was asked about.
+    fn answer(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        if let Some(back) = &confirm.back {
+            back.focus(window);
+        }
+        if accept && self.root() == confirm.root {
+            (confirm.then)(self, window, cx);
+        }
+        cx.notify();
     }
 
     fn fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {

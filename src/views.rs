@@ -1566,23 +1566,22 @@ impl GitDesk {
             self.report(github::SIGNED_OUT, true, cx);
             return;
         };
-        let choice = window.prompt(PromptLevel::Warning, "Publish this repository to GitHub?",
-            Some("GitDesk will create a private repository on your account, named after this folder, and push the current branch."),
-            &["Cancel", "Publish privately"], cx);
-        cx.spawn_in(window, async move |view, cx| {
-            if let Ok(1) = choice.await {
-                let _ = view.update_in(cx, |app, w, cx| {
-                    app.mutate("Publishing private repository…", w, cx, move |path| {
-                        let name = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .ok_or("This folder has no name to publish under.")?;
-                        git::publish(path, &github::create_repository(&session, name)?)
-                    })
-                });
-            }
-        })
-        .detach();
+        self.ask(
+            "Publish this repository to GitHub?",
+            "GitDesk will create a private repository on your account, named after this folder, and push the current branch.",
+            "Publish privately",
+            window,
+            cx,
+            move |app, w, cx| {
+                app.mutate("Publishing private repository…", w, cx, move |path| {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or("This folder has no name to publish under.")?;
+                    git::publish(path, &github::create_repository(&session, name)?)
+                })
+            },
+        );
     }
 
     /// One line of the changed files list. Every row has the same columns: its number, the
@@ -5229,6 +5228,66 @@ impl Render for GitDesk {
                 );
             let dialog = crate::accessibility::modal(dialog, self.form.as_ref().unwrap().title());
             layout = layout.child(dialog);
+        }
+        if let Some(confirm) = &self.confirm {
+            let scope = self.confirm_focus.clone();
+            let dialog = div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().background.opacity(0.75))
+                .p_4()
+                .child(
+                    column()
+                        .id("confirm-dialog")
+                        .track_focus(&scope)
+                        .tab_group()
+                        .tab_stop(false)
+                        .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
+                            match event.keystroke.key.as_str() {
+                                "escape" => app.answer(false, w, cx),
+                                "tab" => step_focus(&scope, event.keystroke.modifiers.shift, w, cx),
+                                _ => return,
+                            }
+                            w.prevent_default();
+                            cx.stop_propagation();
+                        }))
+                        .w(px(460.))
+                        .max_w_full()
+                        .border_2()
+                        .border_color(rule(cx))
+                        .rounded(px(3.))
+                        .bg(cx.theme().background)
+                        .p_5()
+                        .gap_3()
+                        .child(heading(confirm.message.clone()))
+                        .child(caption(confirm.detail.clone(), cx).text_size(px(14.)).line_height(px(20.)))
+                        .child(
+                            row()
+                                .justify_end()
+                                .pt_2()
+                                .child(self.action(
+                                    "confirm-cancel",
+                                    "Cancel",
+                                    false,
+                                    false,
+                                    cx,
+                                    |app, w, cx| app.answer(false, w, cx),
+                                ))
+                                .child(self.action(
+                                    "confirm-accept",
+                                    confirm.accept.clone(),
+                                    true,
+                                    false,
+                                    cx,
+                                    |app, w, cx| app.answer(true, w, cx),
+                                )),
+                        ),
+                );
+            layout = layout.child(crate::accessibility::modal(dialog, &confirm.message));
         }
         crate::accessibility::frame(layout)
     }
