@@ -353,17 +353,15 @@ fn file_menu(
         menu.push(entry(label, move |app, w, cx| {
             app.include(&target, staged, w, cx)
         }));
-        if !staged {
-            let label = if count == 1 {
-                "Discard changes…".to_owned()
-            } else {
-                format!("Discard {count} selected changes…")
-            };
-            let target = file.clone();
-            menu.push(entry(label, move |app, w, cx| {
-                app.discard_file(&target, w, cx)
-            }));
-        }
+        let label = if count == 1 {
+            "Discard changes…".to_owned()
+        } else {
+            format!("Discard {count} selected changes…")
+        };
+        let target = file.clone();
+        menu.push(entry(label, move |app, w, cx| {
+            app.discard_file(&target, staged, w, cx)
+        }));
         menu.push(None);
     }
     if file.index == '?' {

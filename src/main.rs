@@ -1516,24 +1516,38 @@ impl GitDesk {
         );
     }
 
-    /// Discards the working-tree changes of a row, or of the selection it belongs to.
+    /// Discards a row, or the selection it belongs to. An unstaged row loses its working-tree
+    /// changes; a staged row goes back to the last commit.
     fn discard_file(
         &mut self,
         file: &git::FileChange,
+        staged: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let files = self.group(file, false);
-        let (message, detail) = match files.as_slice() {
-            [file] if file.index == '?' => (
+        let files = self.group(file, staged);
+        let (message, detail) = match (staged, files.as_slice()) {
+            (true, [file]) if file.index == 'A' => (
+                format!("Delete {}?", file.path),
+                "This file is new in the commit you are preparing. It will be permanently deleted.",
+            ),
+            (true, [file]) => (
+                format!("Discard changes to {}?", file.path),
+                "The file goes back to the last commit. Its staged changes, and any unstaged edits to it, will be permanently lost.",
+            ),
+            (true, files) => (
+                format!("Discard changes to {} files?", files.len()),
+                "The selected files go back to the last commit. Their staged changes, and any unstaged edits to them, will be permanently lost, and selected new files will be deleted.",
+            ),
+            (false, [file]) if file.index == '?' => (
                 format!("Delete {}?", file.path),
                 "This new file is not in Git. It will be permanently deleted.",
             ),
-            [file] => (
+            (false, [file]) => (
                 format!("Discard changes to {}?", file.path),
                 "Unstaged edits to this file will be permanently lost. Staged changes are kept.",
             ),
-            files => (
+            (false, files) => (
                 format!("Discard changes to {} files?", files.len()),
                 "Unstaged edits to the selected files will be permanently lost, and selected new files will be deleted. Staged changes are kept.",
             ),
@@ -1546,7 +1560,11 @@ impl GitDesk {
             cx,
             move |app, window, cx| {
                 app.mutate("Discarding changes…", window, cx, move |root| {
-                    git::discard(root, &files)
+                    if staged {
+                        git::discard_staged(root, &files)
+                    } else {
+                        git::discard(root, &files)
+                    }
                 })
             },
         );

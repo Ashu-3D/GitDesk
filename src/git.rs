@@ -782,6 +782,20 @@ pub fn discard(root: &Path, files: &[FileChange]) -> Result<String> {
     for_paths(root, &["restore", "--worktree"], paths(false))
 }
 
+/// Puts each file back as the last commit has it, throwing away its staged changes and any
+/// unstaged edits with them. A file the commit would add has nothing to go back to, so it
+/// is deleted.
+pub fn discard_staged(root: &Path, files: &[FileChange]) -> Result<String> {
+    let paths = |added: bool| {
+        files
+            .iter()
+            .filter(move |file| (file.index == 'A') == added)
+            .map(|file| file.path.as_str())
+    };
+    for_paths(root, &["rm", "--quiet", "-f"], paths(true))?;
+    for_paths(root, &["restore", "--staged", "--worktree"], paths(false))
+}
+
 /// The `.gitignore` line that matches exactly this repository-relative path.
 pub fn ignore_pattern(path: &str) -> String {
     let mut pattern = String::from("/");
@@ -1268,6 +1282,33 @@ mod changed_files_tests {
         assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "staged\n");
         assert!(!root.join("new.txt").exists());
         assert!(root.join("other.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discarding_staged_files_goes_back_to_the_last_commit() {
+        let root = repository("staged", "kept.txt", "first\n");
+        let git = |args: &[&str]| super::git(&root, args);
+        let change = |path: &str, index, work_tree| super::FileChange {
+            path: path.into(),
+            index,
+            work_tree,
+        };
+        // A staged edit with a further unstaged one, and a file the commit would add.
+        std::fs::write(root.join("kept.txt"), "staged\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        git(&["add", "--", "kept.txt", "new.txt"]).unwrap();
+        std::fs::write(root.join("kept.txt"), "edited\n").unwrap();
+        std::fs::write(root.join("other.txt"), "not chosen\n").unwrap();
+        super::discard_staged(&root, &[change("kept.txt", 'M', 'M'), change("new.txt", 'A', ' ')])
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "first\n");
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(git(&["status", "--porcelain"]).unwrap(), "?? other.txt\n");
+        // A staged deletion comes back.
+        git(&["rm", "--quiet", "--", "kept.txt"]).unwrap();
+        super::discard_staged(&root, &[change("kept.txt", 'D', ' ')]).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "first\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 
