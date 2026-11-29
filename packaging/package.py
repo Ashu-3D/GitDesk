@@ -73,7 +73,8 @@ def macos(binary, arch, version, notices):
         executable.parent.mkdir(parents=True)
         resources.mkdir()
         shutil.copy2(binary, executable)
-        for license_file in (ROOT / "LICENSE", ROOT / "assets/InstrumentSans-OFL.txt", notices):
+        font_licenses = sorted((ROOT / "assets/fonts").glob("*-OFL.txt"))
+        for license_file in (ROOT / "LICENSE", *font_licenses, notices):
             shutil.copy2(license_file, resources)
         icons = work / "GitDesk.iconset"
         icons.mkdir()

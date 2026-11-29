@@ -1,11 +1,23 @@
 use super::*;
-use crate::controls::{Button, Input, readable};
+use crate::controls::{Button, Input, OneLine, readable};
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::ButtonVariants,
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     scroll::{Scrollable, ScrollableElement, Scrollbar},
 };
+
+/// The condensed face: headings and the fields of the label bar.
+const DISPLAY: &str = "Barlow Condensed";
+/// Height of one row in every list.
+const ROW: f32 = 35.;
+/// Text size and row height of code in a diff.
+const CODE_SIZE: f32 = 13.;
+const CODE_ROW: f32 = 22.;
+/// The summary line Git tools show in full.
+const SUMMARY_LENGTH: usize = 72;
+/// Right padding of a scrolling list, so nothing sits under its scrollbar.
+const GUTTER: f32 = 22.;
 
 fn row() -> Div {
     div().flex().items_center().gap_2()
@@ -21,19 +33,28 @@ fn grouped_count(value: usize) -> String {
     }
     digits
 }
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!(
+        "{} {}",
+        grouped_count(count),
+        if count == 1 { one } else { many }
+    )
+}
 
 fn heading(label: impl Into<SharedString>) -> Div {
     let label = label.into();
     div()
-        .text_size(px(23.))
-        .line_height(px(29.))
+        .font_family(DISPLAY)
+        .text_size(px(24.))
+        .line_height(px(28.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(readable(format!("heading-{label}"), label))
 }
 fn caption(label: impl Into<SharedString>, cx: &App) -> Div {
     let value = label.into();
     div()
-        .text_sm()
+        .text_size(px(13.))
+        .line_height(px(18.))
         .text_color(cx.theme().muted_foreground)
         .child(readable(format!("caption-{value}"), value))
 }
@@ -41,64 +62,394 @@ fn caption(label: impl Into<SharedString>, cx: &App) -> Div {
 fn scroller(id: &'static str) -> Scrollable<Stateful<Div>> {
     column().id(id).flex_1().min_h_0().overflow_y_scrollbar()
 }
+/// A heading inside a list or a pane, or the one line an empty list shows.
 fn section(label: impl Into<SharedString>, cx: &App) -> Div {
     let label = label.into();
     div()
         .px_3()
-        .py_2()
+        .pt_3()
+        .pb_1()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(15.))
-        .text_color(cx.theme().foreground)
+        .text_size(px(13.))
+        .text_color(cx.theme().muted_foreground)
         .child(readable(format!("heading-{label}"), label))
 }
 fn empty(title: &str, help: &str, cx: &App) -> Div {
     column()
         .p_6()
-        .gap_2()
+        .gap_1()
         .child(heading(title.to_owned()))
         .child(caption(help.to_owned(), cx))
 }
+/// The structural rule between regions, drawn in the ink itself.
+fn rule(cx: &App) -> Hsla {
+    cx.theme().foreground
+}
+/// Text colours of a list row: its ink and the quieter one. A selected row is inverted.
+fn row_inks(selected: bool, cx: &App) -> (Hsla, Hsla) {
+    let theme = cx.theme();
+    if selected {
+        (theme.background, theme.background.opacity(0.72))
+    } else {
+        (theme.foreground, theme.muted_foreground)
+    }
+}
 fn list_style(selected: bool, cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    let theme = cx.theme();
+    let (fill, hover) = if selected {
+        (theme.foreground, theme.foreground)
+    } else {
+        (theme.transparent, theme.accent)
+    };
     gpui_component::button::ButtonCustomVariant::new(cx)
-        .color(if selected {
-            cx.theme().accent
-        } else {
-            cx.theme().transparent
-        })
+        .color(fill)
+        .foreground(row_inks(selected, cx).0)
+        .hover(hover)
+        .active(hover)
+}
+/// A bordered button on a pane: the quiet partner of the orange primary action.
+fn outline_style(cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    gpui_component::button::ButtonCustomVariant::new(cx)
+        .color(cx.theme().background)
+        .foreground(cx.theme().foreground)
+        .border(cx.theme().input)
         .hover(cx.theme().accent)
         .active(cx.theme().accent)
 }
-fn file_status(change: char, cx: &App) -> (&'static str, Hsla) {
+/// Width of the list column every page leads with.
+fn list_width(compact: bool) -> f32 {
+    if compact { 300. } else { 388. }
+}
+/// The list column itself.
+fn sidebar(compact: bool, cx: &App) -> Div {
+    column()
+        .w(px(list_width(compact)))
+        .flex_shrink_0()
+        .border_r_2()
+        .border_color(rule(cx))
+}
+/// Room for a list row's text. A button sizes itself to what it holds, so text inside one
+/// only truncates when it is given its width: the column, less its rule and `taken`.
+fn row_text(compact: bool, taken: f32) -> f32 {
+    list_width(compact) - 2. - taken
+}
+/// Width of [`line_counts`]. The code face advances 0.6 em, so its text can be measured here.
+fn line_counts_width(lines: git::LineCount) -> f32 {
+    let advance = 12. * 0.6;
+    let width = |count: u32| (grouped_count(count as usize).len() + 1) as f32 * advance;
+    (width(lines.0) + if lines.1 > 0 { 8. + width(lines.1) } else { 0. }).ceil()
+}
+/// One line of a page's list: a hairline below it, inverted while it is the selected one.
+fn list_row(selected: bool, cx: &App) -> Div {
     let theme = cx.theme();
-    let dark = theme.is_dark();
-    let amber = rgb(if dark { 0xefc778 } else { 0x75500a }).into();
-    let blue = rgb(if dark { 0xa0caf8 } else { 0x235680 }).into();
+    let (ink, _) = row_inks(selected, cx);
+    let hover = theme.accent;
+    row()
+        .min_h(px(ROW))
+        .flex_shrink_0()
+        .pr_3()
+        .gap_2()
+        .border_b_1()
+        .border_color(theme.border)
+        .text_color(ink)
+        .when(selected, |line| line.bg(theme.foreground))
+        .when(!selected, |line| line.hover(move |style| style.bg(hover)))
+}
+/// A button inside a list row. The row paints hover and selection, so the button stays clear.
+fn clear_style(selected: bool, cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    let clear = cx.theme().transparent;
+    gpui_component::button::ButtonCustomVariant::new(cx)
+        .color(clear)
+        .foreground(row_inks(selected, cx).0)
+        .hover(clear)
+        .active(clear)
+}
+/// A stop on the track: filled once the commit has reached the remote, hollow while it is
+/// still local.
+fn stop(size: f32, filled: bool, color: Hsla) -> Div {
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded_full()
+        .border_2()
+        .border_color(color)
+        .when(filled, |stop| stop.bg(color))
+}
+/// The name of whatever a detail pane is showing.
+fn title(label: impl Into<SharedString>, narrow: bool) -> Div {
+    let label = label.into();
+    div()
+        .min_w_0()
+        .font_family(DISPLAY)
+        .text_size(px(if narrow { 24. } else { 30. }))
+        .line_height(px(if narrow { 28. } else { 34. }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(readable(format!("heading-{label}"), label))
+}
+/// A named group of related actions in a detail pane. The names share one column.
+fn action_group(label: &'static str, buttons: Div, cx: &App) -> Div {
+    row()
+        .items_start()
+        .px_5()
+        .py_2()
+        .gap_3()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .w(px(88.))
+                .flex_shrink_0()
+                .pt(px(7.))
+                .text_size(px(13.))
+                .text_color(cx.theme().muted_foreground)
+                .child(readable(format!("group-{label}"), label)),
+        )
+        .child(buttons.flex_1().min_w_0().flex_wrap().gap_2())
+}
+/// The frame around a set of choices where exactly one is on. The chosen one is inverted.
+fn segmented(cx: &App) -> Div {
+    row()
+        .gap_0()
+        .flex_shrink_0()
+        .border_1()
+        .border_color(cx.theme().input)
+        .rounded(px(3.))
+        .overflow_hidden()
+}
+/// A bordered button that opens a menu.
+fn menu_button(id: &'static str, label: &'static str, cx: &App) -> gpui_component::button::Button {
+    gpui_component::button::Button::new(id)
+        .custom(outline_style(cx))
+        .h(px(34.))
+        .child(
+            row()
+                .gap_2()
+                .child(label)
+                .child(icons::glyph(
+                    icons::Glyph::Chevron,
+                    cx.theme().muted_foreground,
+                )),
+        )
+}
+fn checkbox(checked: bool, selected: bool, cx: &App) -> Div {
+    let (ink, _) = row_inks(selected, cx);
+    let paper = if selected {
+        cx.theme().foreground
+    } else {
+        cx.theme().background
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(ink)
+        .bg(if checked { ink } else { paper })
+        .when(checked, |d| d.child(icons::glyph(icons::Glyph::Check, paper)))
+}
+/// A count beside a tab or a heading.
+fn tally(value: impl Into<SharedString>, ink: Hsla, cx: &App) -> Div {
+    div()
+        .px(px(5.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(ink)
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .child(value.into())
+}
+/// Lines added and removed, in the two colours that mean only that.
+fn line_counts(lines: git::LineCount, selected: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    // On an inverted row the two colours swap to the other theme's pair to stay readable.
+    let (added, removed) = match (selected, theme.is_dark()) {
+        (false, false) | (true, true) => (0x1a7f37, 0xc2281b),
+        _ => (0x5fcf80, 0xff8674),
+    };
+    row()
+        .gap_2()
+        .flex_shrink_0()
+        .font_family(theme.mono_font_family.clone())
+        .text_size(px(12.))
+        .child(
+            div()
+                .text_color(rgb(added))
+                .child(format!("+{}", grouped_count(lines.0 as usize))),
+        )
+        .when(lines.1 > 0, |r| {
+            r.child(
+                div()
+                    .text_color(rgb(removed))
+                    .child(format!("\u{2212}{}", grouped_count(lines.1 as usize))),
+            )
+        })
+}
+fn menu_item(
+    view: &WeakEntity<GitDesk>,
+    label: impl Into<SharedString>,
+    run: impl Fn(&mut GitDesk, &mut Window, &mut Context<GitDesk>) + 'static,
+) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        let _ = view.update(cx, |app, cx| run(app, window, cx));
+    })
+}
+/// Actions for one row of the changed files list, shared by its right-click menu and the
+/// File actions button. `count` is how many selected rows the group actions cover.
+fn file_menu(
+    mut menu: PopupMenu,
+    view: &WeakEntity<GitDesk>,
+    file: &git::FileChange,
+    staged: bool,
+    count: usize,
+    editors: &[editors::Editor],
+) -> PopupMenu {
+    let path = file.path.clone();
+    if !file.has_conflict() {
+        let label = match (staged, count) {
+            (false, 1) => "Include in commit".to_owned(),
+            (true, 1) => "Exclude from commit".to_owned(),
+            (false, _) => format!("Include {count} selected files"),
+            (true, _) => format!("Exclude {count} selected files"),
+        };
+        let target = file.clone();
+        menu = menu.item(menu_item(view, label, move |app, w, cx| {
+            app.include(&target, staged, w, cx)
+        }));
+        if !staged {
+            let label = if count == 1 {
+                "Discard changes…".to_owned()
+            } else {
+                format!("Discard {count} selected changes…")
+            };
+            let target = file.clone();
+            menu = menu.item(menu_item(view, label, move |app, w, cx| {
+                app.discard_file(&target, w, cx)
+            }));
+        }
+        menu = menu.separator();
+    }
+    if file.index == '?' {
+        let mut patterns = vec![("Ignore file".to_owned(), git::ignore_pattern(&path))];
+        if let Some(extension) = Path::new(&path).extension().and_then(|e| e.to_str()) {
+            patterns.push((
+                format!("Ignore all .{extension} files"),
+                format!("*.{extension}"),
+            ));
+        }
+        for (label, pattern) in patterns {
+            menu = menu.item(menu_item(view, label, move |app, w, cx| {
+                let pattern = pattern.clone();
+                app.mutate("Updating .gitignore…", w, cx, move |root| {
+                    git::ignore(root, &pattern)
+                })
+            }));
+        }
+        menu = menu.separator();
+    }
+    for (label, absolute) in [("Copy file path", true), ("Copy relative path", false)] {
+        let path = path.clone();
+        menu = menu.item(menu_item(view, label, move |app, _, cx| {
+            let Some(root) = app.root() else {
+                return;
+            };
+            let text = if absolute {
+                root.join(&path)
+            } else {
+                PathBuf::from(&path)
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(native(&text)));
+        }));
+    }
+    let reveal = path.clone();
+    menu = menu
+        .separator()
+        .item(menu_item(view, "Show in file manager", move |app, w, cx| {
+            app.reveal(Some(reveal.clone()), w, cx)
+        }));
+    if file.work_tree == 'D' || file.index == 'D' {
+        return menu;
+    }
+    for editor in editors {
+        let label = format!("Open in {}", editor.name);
+        let (editor, path) = (editor.path.clone(), path.clone());
+        menu = menu.item(menu_item(view, label, move |app, w, cx| {
+            if let Some(root) = app.root() {
+                app.launch_editor(Some(editor.clone()), root.join(&path), w, cx);
+            }
+        }));
+    }
+    menu.item(menu_item(
+        view,
+        "Open with default program",
+        move |app, w, cx| {
+            let path = path.clone();
+            app.external("Opening file…", w, cx, move |root| {
+                open_local(&root.join(path))
+            });
+        },
+    ))
+}
+/// The word, the letter and the colour of a change. Only new, deleted and conflicted files are
+/// coloured, so the common case stays quiet.
+fn file_status(change: char, cx: &App) -> (&'static str, &'static str, Hsla) {
+    let theme = cx.theme();
     match change {
-        'D' => ("Deleted", theme.danger),
-        '?' => ("New", theme.success),
-        'A' => ("Added", theme.success),
-        'M' => ("Modified", amber),
-        'T' => ("Type change", amber),
-        'R' => ("Renamed", blue),
-        'C' => ("Copied", blue),
-        'U' => (
-            "Conflict",
-            rgb(if dark { 0xebbcf2 } else { 0x703377 }).into(),
-        ),
-        _ => ("Changed", theme.foreground),
+        'D' => ("Deleted", "D", theme.danger),
+        '?' => ("New", "N", theme.success),
+        'A' => ("Added", "A", theme.success),
+        'M' => ("Modified", "M", theme.foreground),
+        'T' => ("Type change", "T", theme.foreground),
+        'R' => ("Renamed", "R", theme.foreground),
+        'C' => ("Copied", "C", theme.foreground),
+        'U' => ("Conflict", "U", theme.danger),
+        _ => ("Changed", "M", theme.foreground),
     }
 }
+/// The boxed status letter every file list leads with. A conflict is the one filled box.
+fn status_box(change: char, selected: bool, cx: &App) -> Div {
+    let (_, letter, color) = file_status(change, cx);
+    let (ink, _) = row_inks(selected, cx);
+    let color = if selected { ink } else { color };
+    let filled = change == 'U' && !selected;
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(18.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(color)
+        .when(filled, |d| d.bg(color))
+        .text_color(if filled { cx.theme().background } else { color })
+        .font_family(cx.theme().mono_font_family.clone())
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .child(letter)
+}
+/// Background of a diff line and the colour of its sign.
 fn diff_colors(prefix: char, cx: &App) -> (Hsla, Hsla) {
-    let dark = cx.theme().is_dark();
-    let (background, foreground) = match (prefix, dark) {
-        ('+', false) => (0xe2f4e8, 0x115a35),
-        ('-', false) => (0xfae7e7, 0x832d37),
-        ('+', true) => (0x1d342c, 0xb0dfbd),
-        ('-', true) => (0x33282d, 0xefbdc0),
-        ('@', _) => return (cx.theme().muted, cx.theme().muted_foreground),
-        _ => return (cx.theme().background, cx.theme().foreground),
+    let theme = cx.theme();
+    let background = match (prefix, theme.is_dark()) {
+        ('+', false) => 0xe2f3e7,
+        ('-', false) => 0xfbe6e3,
+        ('+', true) => 0x12301d,
+        ('-', true) => 0x3a1a17,
+        _ => return (theme.background, theme.muted_foreground),
     };
-    (rgb(background).into(), rgb(foreground).into())
+    (
+        rgb(background).into(),
+        if prefix == '+' {
+            theme.success
+        } else {
+            theme.danger
+        },
+    )
 }
 
 impl GitDesk {
@@ -115,8 +466,8 @@ impl GitDesk {
         let label = label.into();
         let button = Button::new(button_id)
             .named(label.clone())
-            .with_size(px(36.))
-            .h(px(36.))
+            .with_size(px(34.))
+            .h(px(34.))
             .px_3()
             .disabled(disabled);
         let button = if primary {
@@ -128,21 +479,40 @@ impl GitDesk {
             button.primary().child(
                 div()
                     .text_color(color)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .child(label),
             )
         } else {
-            button
-                .custom(
-                    gpui_component::button::ButtonCustomVariant::new(cx)
-                        .color(cx.theme().background)
-                        .border(cx.theme().border)
-                        .hover(cx.theme().secondary_hover)
-                        .active(cx.theme().secondary_hover),
-                )
-                .label(label)
+            button.custom(outline_style(cx)).label(label)
         };
         button.on_click(cx.listener(move |app, _, window, cx| action(app, window, cx)))
+    }
+
+    /// The button inside a list row. Its text is given `width`, so a long name ends in an
+    /// ellipsis instead of running under the next column.
+    fn row_action(
+        &self,
+        button_id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        width: f32,
+        selected: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        let label = label.into();
+        Button::new(button_id)
+            .named(label.clone())
+            .tooltip(label.clone())
+            .selection(selected)
+            .custom(clear_style(selected, cx))
+            .disabled(self.busy)
+            .justify_start()
+            .w_full()
+            .h(px(ROW - 1.))
+            .px_3()
+            .rounded(px(0.))
+            .child(div().w(px(width)).one_line().child(label))
+            .on_click(cx.listener(move |app, _, window, cx| action(app, window, cx)))
     }
 
     fn git_button(
@@ -169,17 +539,53 @@ impl GitDesk {
         )
     }
 
-    fn navigation(&self, cx: &mut Context<Self>) -> Div {
-        let mut tabs = row()
-            .h(px(43.))
-            .px_4()
-            .gap_1()
+    /// Marks Settings while a newer release is waiting there.
+    fn page_label(&self, page: Page) -> &'static str {
+        if page == Page::Settings && matches!(self.update, update::Status::Available(_)) {
+            "Settings • Update"
+        } else {
+            page.label()
+        }
+    }
+
+    /// The top of a page's list column: what it lists, a note on its state, and the filter.
+    fn list_head(
+        &self,
+        title: String,
+        note: String,
+        filter: impl Into<SharedString>,
+        cx: &App,
+    ) -> Div {
+        column()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(cx.theme().border);
+            .p_3()
+            .gap_2()
+            .child(
+                row()
+                    .items_end()
+                    .justify_between()
+                    .child(heading(title))
+                    .when(!note.is_empty(), |head| head.child(caption(note, cx))),
+            )
+            .child(
+                Input::new(&self.filter, filter)
+                    .h(px(34.))
+                    .prefix(icons::search(cx.theme().muted_foreground)),
+            )
+    }
+
+    /// The tab strip under the label bar. The open page is the inverted tab.
+    fn navigation(&self, cx: &mut Context<Self>) -> Div {
+        let mut tabs = div()
+            .flex()
+            .h(px(42.))
+            .flex_shrink_0()
+            .border_b_2()
+            .border_color(rule(cx));
         for page in [
             Page::Changes,
             Page::History,
+            Page::Branches,
             Page::PullRequests,
             Page::Settings,
         ] {
@@ -187,30 +593,39 @@ impl GitDesk {
                 tabs = tabs.child(div().flex_1());
             }
             let active = self.page == page;
-            let color = if active {
-                cx.theme().foreground
-            } else {
-                cx.theme().muted_foreground
-            };
+            let (ink, _) = row_inks(active, cx);
+            let count = match page {
+                Page::Changes => self.repo.as_ref().map(|repo| repo.files.entries.len()),
+                Page::PullRequests => self
+                    .pull_requests
+                    .as_ref()
+                    .and_then(|loaded| loaded.as_ref().ok())
+                    .map(Vec::len),
+                _ => None,
+            }
+            .filter(|count| *count > 0);
             tabs = tabs.child(
-                Button::new(page.label())
-                    .named(page.label())
+                Button::new(format!("tab-{}", page.label()))
+                    .named(self.page_label(page))
                     .selection(active)
                     .custom(list_style(active, cx))
-                    .h(px(30.))
-                    .px_3()
+                    .h(px(40.))
+                    .px_5()
+                    .rounded(px(0.))
                     .disabled(self.busy)
                     .child(
-                        row().gap_2().child(icons::navigation(page, color)).child(
-                            div()
-                                .text_sm()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .child(page.label()),
-                        ),
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .child(self.page_label(page)),
+                            )
+                            .children(count.map(|count| tally(grouped_count(count), ink, cx))),
                     )
                     .on_click(cx.listener(move |app, _, w, cx| app.navigate(page, w, cx))),
             );
@@ -218,26 +633,55 @@ impl GitDesk {
         tabs
     }
 
+    /// The label bar: where the work comes from, the branch that carries it, and where it goes.
+    /// It is black in both themes.
     fn toolbar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let mut bar = row()
-            .h(px(57.))
-            .px_4()
-            .gap_3()
+        const INK: u32 = 0xffffff;
+        const QUIET: u32 = 0xa8a8a8;
+        const LINE: u32 = 0x3a3a3a;
+        const HOVER: u32 = 0x262626;
+        let ground = if cx.theme().is_dark() {
+            0x000000
+        } else {
+            0x0a0a0a
+        };
+        // A control drawn on the bar. An inverted one is the white button the eye lands on.
+        let on_bar = |inverted: bool, cx: &App| {
+            let (fill, ink, hover) = if inverted {
+                (INK, 0x0a0a0a, 0xdcdcd8)
+            } else {
+                (ground, INK, HOVER)
+            };
+            gpui_component::button::ButtonCustomVariant::new(cx)
+                .color(rgb(fill).into())
+                .foreground(rgb(ink).into())
+                .hover(rgb(hover).into())
+                .active(rgb(hover).into())
+        };
+        let mut bar = div()
+            .flex()
+            .h(px(68.))
             .flex_shrink_0()
-            .bg(cx.theme().muted)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(row().gap_2().child(icons::mark()).when(
-                !compact || self.repo.is_none(),
-                |brand| {
-                    brand.child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("GitDesk"),
-                    )
-                },
-            ));
+            .bg(rgb(ground))
+            .text_color(rgb(INK))
+            .when(cx.theme().is_dark(), |bar| {
+                bar.border_b_1().border_color(rgb(LINE))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .px_5()
+                    .font_family(DISPLAY)
+                    .text_size(px(28.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("GitDesk"),
+            );
+        if self.wants_sign_in() {
+            // The sign-in screen stands alone: the bar carries only the name.
+            return bar;
+        }
         let Some(repo) = &self.repo else {
             let next = if self.page == Page::Settings {
                 Page::Repositories
@@ -245,148 +689,226 @@ impl GitDesk {
                 Page::Settings
             };
             return bar.child(div().flex_1()).child(
-                self.action(
-                    next.label(),
-                    next.label(),
-                    false,
-                    false,
-                    cx,
-                    move |app, w, cx| app.navigate(next, w, cx),
-                )
-                .ghost(),
+                row().pr_4().child(
+                    Button::new(next.label())
+                        .named(self.page_label(next))
+                        .custom(on_bar(false, cx))
+                        .h(px(36.))
+                        .px_3()
+                        .disabled(self.busy)
+                        .label(self.page_label(next))
+                        .on_click(cx.listener(move |app, _, w, cx| app.navigate(next, w, cx))),
+                ),
             );
+        };
+        let field = |label: &'static str, value: String, opens: bool| {
+            column()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(QUIET))
+                        .child(label),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .one_line()
+                                .font_family(DISPLAY)
+                                .text_size(px(26.))
+                                .line_height(px(28.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(value),
+                        )
+                        .when(opens, |r| {
+                            r.child(icons::glyph(icons::Glyph::Chevron, rgb(QUIET).into()))
+                        }),
+                )
         };
         let name = repo
             .root
             .file_name()
             .unwrap_or(repo.root.as_os_str())
-            .to_string_lossy();
-        for (page, label, value) in [
-            (Page::Repositories, "Current repository", name.as_ref()),
-            (Page::Branches, "Current branch", repo.branch.as_str()),
+            .to_string_lossy()
+            .into_owned();
+        for (page, label, named, value) in [
+            (
+                Page::Repositories,
+                "FROM · REPOSITORY",
+                "Current repository",
+                name,
+            ),
+            (
+                Page::Branches,
+                "BRANCH",
+                "Current branch",
+                repo.branch.clone(),
+            ),
         ] {
             bar = bar
-                .child(div().w(px(1.)).h(px(28.)).bg(cx.theme().border))
+                .child(div().w(px(1.)).flex_shrink_0().bg(rgb(LINE)))
                 .child(
-                    Button::new(page.label())
-                        .named(format!("{label}: {value}"))
+                    Button::new(format!("bar-{named}"))
+                        .named(format!("{named}: {value}"))
                         .selection(self.page == page)
-                        .custom(list_style(self.page == page, cx))
+                        .custom(on_bar(false, cx))
+                        .when(self.page == page, |b| b.bg(rgb(HOVER)))
                         .disabled(self.busy)
-                        .h(px(45.))
-                        .max_w(px(if compact { 185. } else { 255. }))
-                        .px_2()
-                        .child(if page == Page::Repositories {
-                            icons::glyph(icons::Glyph::Repository, cx.theme().muted_foreground)
-                                .into_any_element()
-                        } else {
-                            icons::navigation(page, cx.theme().muted_foreground).into_any_element()
-                        })
-                        .child(
-                            column()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(value.to_owned()),
-                                ),
-                        )
+                        .h(px(68.))
+                        .min_w(px(if compact { 130. } else { 200. }))
+                        .max_w(px(if compact { 200. } else { 300. }))
+                        .px_5()
+                        .rounded(px(0.))
+                        .justify_start()
+                        .child(field(label, value, true))
                         .on_click(cx.listener(move |app, _, w, cx| app.navigate(page, w, cx))),
                 );
         }
-        bar = bar.child(div().flex_1());
-        if repo.origin.is_some() || !repo.upstream.is_empty() || !repo.remote.is_empty() {
-            let (icon, label) = if repo.behind > 0 && repo.ahead == 0 {
-                (
-                    icons::Glyph::Pull,
-                    format!(
-                        "Pull {} {}",
-                        repo.behind,
-                        if repo.behind == 1 {
-                            "commit"
-                        } else {
-                            "commits"
-                        }
-                    ),
-                )
-            } else if repo.ahead > 0 && repo.behind == 0 {
-                (
-                    icons::Glyph::Push,
-                    format!(
-                        "Push {} {}",
-                        repo.ahead,
-                        if repo.ahead == 1 { "commit" } else { "commits" }
-                    ),
-                )
+        let has_remote =
+            repo.origin.is_some() || !repo.upstream.is_empty() || !repo.remote.is_empty();
+        bar = bar.child(div().w(px(1.)).flex_shrink_0().bg(rgb(LINE)));
+        if !compact {
+            let remote = if !repo.upstream.is_empty() {
+                repo.upstream.clone()
+            } else if has_remote {
+                "Not published".to_owned()
             } else {
-                (icons::Glyph::Fetch, "Fetch remote".into())
+                "No remote".to_owned()
             };
             bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_5()
+                    .min_w_0()
+                    .max_w(px(300.))
+                    .child(field("TO · REMOTE", remote, false)),
+            );
+        }
+        let mut tools = row().gap_2().pr_4().flex_shrink_0();
+        if has_remote {
+            let (icon, label) = if repo.behind > 0 {
+                (
+                    icons::Glyph::Pull,
+                    format!("Pull {}", plural(repo.behind as usize, "commit", "commits")),
+                )
+            } else if repo.ahead > 0 {
+                (
+                    icons::Glyph::Push,
+                    format!("Push {}", plural(repo.ahead as usize, "commit", "commits")),
+                )
+            } else {
+                (icons::Glyph::Fetch, "Fetch remote".to_owned())
+            };
+            // Commits waiting to move make this the white button; an idle fetch stays outlined.
+            let waiting = !matches!(icon, icons::Glyph::Fetch);
+            tools = tools.child(
                 Button::new("sync")
                     .named(label.clone())
-                    .ghost()
+                    .custom(on_bar(waiting, cx).border(rgb(INK).into()))
                     .disabled(self.busy)
                     .h(px(36.))
-                    .child(icons::glyph(icon, cx.theme().muted_foreground))
-                    .child(label)
+                    .px_3()
+                    .child(icons::glyph(
+                        icon,
+                        rgb(if waiting { 0x0a0a0a } else { INK }).into(),
+                    ))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                     .on_click(cx.listener(move |app, _, w, cx| match icon {
-                        icons::Glyph::Pull => {
-                            app.command(words(&["pull", "--ff-only"]), "Pulling commits…", w, cx)
-                        }
+                        icons::Glyph::Pull => app.pull(w, cx),
                         icons::Glyph::Push => app.push(w, cx),
-                        _ => app.command(words(&["fetch", "--all", "--prune"]), "Fetching…", w, cx),
+                        _ => app.fetch(w, cx),
                     })),
             );
         }
-        bar.child(
-            self.action(
-                "repo-actions",
-                "Repository actions",
-                false,
-                false,
-                cx,
-                |app, _, cx| {
+        tools = tools.child(
+            Button::new("repo-actions")
+                .named("Repository actions")
+                .custom(on_bar(false, cx))
+                .disabled(self.busy)
+                .h(px(36.))
+                .px_3()
+                .child(if compact {
+                    "Actions"
+                } else {
+                    "Repository actions"
+                })
+                .child(icons::glyph(icons::Glyph::Chevron, rgb(QUIET).into()))
+                .on_click(cx.listener(|app, _, _, cx| {
                     app.show_repo_actions = !app.show_repo_actions;
                     cx.notify();
-                },
-            )
-            .ghost()
-            .small(),
-        )
+                })),
+        );
+        bar.child(div().flex_1()).child(tools)
     }
 
     fn repository_actions(&self, cx: &mut Context<Self>) -> Div {
         let mut menu = column()
             .absolute()
-            .top(px(50.))
+            .top(px(60.))
             .right(px(12.))
-            .w(px(212.))
+            .min_w(px(220.))
             .p_1()
             .bg(cx.theme().background)
             .border_1()
-            .border_color(cx.theme().border)
-            .rounded(px(7.))
-            .shadow_md()
+            .border_color(cx.theme().input)
+            .rounded(px(3.))
             .occlude();
+        let has_remote = self
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.origin.is_some() || !r.upstream.is_empty() || !r.remote.is_empty());
+        let diverged = self
+            .repo
+            .as_ref()
+            .is_some_and(|r| !r.upstream.is_empty() && r.ahead > 0 && r.behind > 0);
         for (id, label) in [
             ("fetch", "Fetch remote"),
             ("pull", "Pull commits"),
             ("push", "Push commits"),
+            ("force-push", "Force push…"),
             ("refresh", "Refresh local changes"),
+            ("github", "View on GitHub"),
+            ("editor", ""),
+            ("terminal", "Open in terminal"),
+            ("files", "Show in file manager"),
             ("open", "Open another folder"),
         ] {
-            let remote = matches!(id, "fetch" | "pull" | "push");
-            let has_remote = self.repo.as_ref().is_some_and(|r| {
-                r.origin.is_some() || !r.upstream.is_empty() || !r.remote.is_empty()
-            });
+            if id == "force-push" && !diverged {
+                continue;
+            }
+            if id == "editor" {
+                for (ix, editor) in self.editors.iter().enumerate() {
+                    let path = editor.path.clone();
+                    menu = menu.child(
+                        self.action(
+                            format!("editor-{ix}"),
+                            format!("Open in {}", editor.name),
+                            false,
+                            false,
+                            cx,
+                            move |app, w, cx| {
+                                app.show_repo_actions = false;
+                                if let Some(root) = app.root() {
+                                    app.launch_editor(Some(path.clone()), root, w, cx);
+                                }
+                                cx.notify();
+                            },
+                        )
+                        .ghost()
+                        .justify_start()
+                        .w_full(),
+                    );
+                }
+                continue;
+            }
+            let remote = matches!(id, "fetch" | "pull" | "push" | "github");
             menu = menu.child(
                 self.action(
                     id,
@@ -397,20 +919,14 @@ impl GitDesk {
                     move |app, w, cx| {
                         app.show_repo_actions = false;
                         match id {
-                            "fetch" => app.command(
-                                words(&["fetch", "--all", "--prune"]),
-                                "Fetching…",
-                                w,
-                                cx,
-                            ),
-                            "pull" => app.command(
-                                words(&["pull", "--ff-only"]),
-                                "Pulling commits…",
-                                w,
-                                cx,
-                            ),
+                            "fetch" => app.fetch(w, cx),
+                            "pull" => app.pull(w, cx),
                             "push" => app.push(w, cx),
+                            "force-push" => app.force_push(w, cx),
                             "refresh" => app.refresh(w, cx),
+                            "github" => app.view_on_github("", cx),
+                            "terminal" => app.open_terminal(w, cx),
+                            "files" => app.reveal(None, w, cx),
                             _ => app.choose_folder(w, cx),
                         }
                         cx.notify();
@@ -455,20 +971,20 @@ impl GitDesk {
 
     fn form_view(&self, cx: &mut Context<Self>) -> Option<Div> {
         let form = self.form.as_ref()?;
+        let field_label = |label: &'static str| {
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
+        };
         if matches!(form, Form::Clone) && self.page == Page::Repositories {
-            let border = cx.theme().border;
             let mut contents = column()
                 .p_5()
                 .gap_4()
                 .child(
                     row()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(24.))
-                                .font_weight(FontWeight::BOLD)
-                                .child("Clone repository"),
-                        )
+                        .child(heading("Clone repository"))
                         .child(
                             self.action("close-clone", "Close", false, false, cx, |app, w, cx| {
                                 app.dismiss_form(w, cx)
@@ -479,7 +995,7 @@ impl GitDesk {
                         ),
                 )
                 .child(
-                    row().gap_0().children(
+                    segmented(cx).children(
                         [
                             (CloneSource::GitHub, "GitHub"),
                             (CloneSource::Enterprise, "Enterprise"),
@@ -487,6 +1003,7 @@ impl GitDesk {
                         ]
                         .into_iter()
                         .map(|(source, label)| {
+                            let on = self.clone_source == source;
                             self.action(
                                 format!("clone-{label}"),
                                 label,
@@ -495,9 +1012,10 @@ impl GitDesk {
                                 cx,
                                 move |app, w, cx| app.change_clone_source(source, w, cx),
                             )
-                            .when(self.clone_source == source, |b| {
-                                b.custom(list_style(true, cx))
-                            })
+                            .custom(list_style(on, cx))
+                            .selection(on)
+                            .rounded(px(0.))
+                            .h(px(32.))
                             .flex_1()
                         }),
                     ),
@@ -505,8 +1023,11 @@ impl GitDesk {
                 .when(self.clone_source == CloneSource::Enterprise, |pane| {
                     pane.child(
                         row()
+                            .gap_2()
                             .child(div().flex_1().min_w_0().child(
-                                Input::new(&self.clone_host, "Enterprise host").disabled(self.busy),
+                                Input::new(&self.clone_host, "Enterprise host")
+                                    .h(px(34.))
+                                    .disabled(self.busy),
                             ))
                             .child(self.action(
                                 "load-host",
@@ -521,15 +1042,11 @@ impl GitDesk {
                 .when(self.clone_source == CloneSource::Url, |pane| {
                     pane.child(
                         column()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Repository URL"),
-                            )
+                            .gap_1()
+                            .child(field_label("Repository URL"))
                             .child(
                                 Input::new(&self.field, form.fields().0)
-                                    .h(px(38.))
+                                    .h(px(34.))
                                     .disabled(self.busy),
                             ),
                     )
@@ -551,12 +1068,15 @@ impl GitDesk {
                     {
                         count += 1;
                         let target = url.clone();
+                        let on = selected.as_ref() == url;
                         list = list.child(
-                            self.action(
+                            // The dialog is 520 wide: its border, padding and the button's own
+                            // padding leave this much for a repository name.
+                            list_row(on, cx).pr_0().child(self.row_action(
                                 format!("clone-choice-{ix}"),
                                 name.clone(),
-                                false,
-                                false,
+                                520. - 4. - 40. - 24. - 12.,
+                                on,
                                 cx,
                                 move |app, w, cx| {
                                     app.field.update(cx, |input, cx| {
@@ -564,37 +1084,42 @@ impl GitDesk {
                                     });
                                     cx.notify();
                                 },
-                            )
-                            .custom(list_style(selected.as_ref() == url, cx))
-                            .justify_start()
-                            .w_full(),
+                            )),
                         );
                     }
                     pane.child(
                         Input::new(&self.clone_search, "Find a repository")
+                            .h(px(34.))
                             .prefix(icons::search(cx.theme().muted_foreground)),
                     )
-                    .child(list.h(px((count as f32 * 36.).min(144.))))
+                    .child(
+                        div()
+                            .border_t_2()
+                            .border_color(rule(cx))
+                            .child(list.h(px((count as f32 * (ROW + 1.)).min(4. * (ROW + 1.))))),
+                    )
                     .when(self.error, |pane| {
-                        pane.child(caption(self.status.clone(), cx))
+                        pane.child(
+                            div()
+                                .text_color(cx.theme().danger)
+                                .child(readable("clone-error", self.status.clone())),
+                        )
                     })
                 })
                 .child(
                     column()
-                        .gap_2()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Local path"))
+                        .gap_1()
+                        .child(field_label("Local path"))
                         .child(
                             Input::new(&self.field2, form.fields().1.unwrap_or("Local path"))
-                                .h(px(38.))
+                                .h(px(34.))
                                 .disabled(self.busy),
                         ),
                 );
             contents = contents.child(
                 row()
                     .justify_end()
-                    .border_t_1()
-                    .border_color(border)
-                    .pt_3()
+                    .gap_2()
                     .child(
                         self.action("cancel-clone", "Cancel", false, false, cx, |app, w, cx| {
                             app.dismiss_form(w, cx)
@@ -614,7 +1139,7 @@ impl GitDesk {
         }
 
         let (label, second) = form.fields();
-        let mut form_row = row().items_end().child(
+        let mut form_row = row().items_end().gap_2().child(
             column()
                 .flex_1()
                 .min_w_0()
@@ -622,7 +1147,7 @@ impl GitDesk {
                 .child(caption(label, cx))
                 .child(
                     Input::new(&self.field, form.fields().0)
-                        .h(px(38.))
+                        .h(px(34.))
                         .disabled(self.busy),
                 ),
         );
@@ -635,19 +1160,20 @@ impl GitDesk {
                     .child(caption(label, cx))
                     .child(
                         Input::new(&self.field2, form.fields().1.unwrap_or("Local path"))
-                            .h(px(38.))
+                            .h(px(34.))
                             .disabled(self.busy),
                     ),
             );
         }
         Some(
             column()
-                .px_4()
+                .flex_shrink_0()
+                .px_5()
                 .py_3()
                 .gap_2()
                 .bg(cx.theme().muted)
-                .border_b_1()
-                .border_color(cx.theme().border)
+                .border_b_2()
+                .border_color(rule(cx))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(form.title()))
                 .child(
                     form_row
@@ -671,9 +1197,69 @@ impl GitDesk {
         )
     }
 
+    /// The first screen while no GitHub account is signed in.
+    fn welcome(&self, cx: &mut Context<Self>) -> Div {
+        // Until the saved sign-in has been looked up there is nothing to decide yet.
+        let checking = matches!(self.account, Account::Checking);
+        column().size_full().child(
+            column()
+                .w_full()
+                .max_w(px(640.))
+                .p_6()
+                .gap_3()
+                .child(title("Sign in to GitHub", false))
+                .child(div().child(readable(
+                    "sign-in-purpose",
+                    "GitDesk uses your GitHub account to list pull requests, checks and your repositories, and to publish a repository.",
+                )))
+                .child(caption(
+                    "Git keeps the sign-in in its credential manager, the one fetch, pull and push already use. GitDesk stores no password or token of its own.",
+                    cx,
+                ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .pt_2()
+                        .child(self.action(
+                            "sign-in",
+                            "Sign in with your browser",
+                            true,
+                            checking,
+                            cx,
+                            |app, w, cx| app.sign_in(w, cx),
+                        ))
+                        .child(self.action(
+                            "sign-in-token",
+                            "Use a token…",
+                            false,
+                            checking,
+                            cx,
+                            |app, w, cx| app.open_form(Form::Token, w, cx),
+                        ))
+                        .child(
+                            self.action(
+                                "sign-in-skip",
+                                "Skip for now",
+                                false,
+                                false,
+                                cx,
+                                |app, _, cx| app.skip_sign_in(cx),
+                            )
+                            .ghost(),
+                        ),
+                )
+                .child(caption(
+                    "Local repositories and other Git hosts work without signing in. You can sign in later from Settings, under Accounts.",
+                    cx,
+                )),
+        )
+    }
+
     fn repositories(&self, cx: &mut Context<Self>) -> Div {
         let first_run = self.recent.is_empty();
         let actions = row()
+            .flex_wrap()
             .gap_2()
             .child(self.action(
                 "add-local",
@@ -702,29 +1288,24 @@ impl GitDesk {
                 )
                 .ghost(),
             );
-        let mut body = column()
-            .w_full()
-            .max_w(px(832.))
-            .h_full()
-            .min_h_0()
-            .px_6()
-            .pt_8()
-            .pb_4()
-            .gap_4()
-            .child(heading(if first_run {
-                "Open a repository"
-            } else {
-                "Your repositories"
-            }));
         if first_run {
-            return column().size_full().items_center().child(body
-                .child(caption("Open a project from your computer, or clone one from GitHub to start reviewing changes.", cx))
-                .child(actions));
+            return column().size_full().child(
+                column()
+                    .w_full()
+                    .max_w(px(690.))
+                    .p_6()
+                    .gap_3()
+                    .child(title("Open a repository", false))
+                    .child(caption(
+                        "Open a project from your computer, or clone one from GitHub to start reviewing changes.",
+                        cx,
+                    ))
+                    .child(actions),
+            );
         }
         let search = self.filter.read(cx).value().to_lowercase();
         let mut list = scroller("recent-repositories");
         let mut matches = 0;
-        body = body.child(actions);
         for (ix, path) in self.recent.iter().enumerate() {
             let name = path
                 .file_name()
@@ -737,16 +1318,8 @@ impl GitDesk {
                 continue;
             }
             matches += 1;
+            // The repository opened last leads the list, so resuming it is the next step.
             let resume = ix == 0 && search.is_empty();
-            let short_location = if location.chars().count() > 62 {
-                path.ancestors()
-                    .nth(2)
-                    .and_then(|base| path.strip_prefix(base).ok())
-                    .map(|tail| format!("…{}{}", std::path::MAIN_SEPARATOR, tail.display()))
-                    .unwrap_or_else(|| location.clone())
-            } else {
-                location.clone()
-            };
             let folder = path.clone();
             let current = self.repo.as_ref().is_some_and(|repo| repo.root == *path);
             let label = if current {
@@ -771,49 +1344,73 @@ impl GitDesk {
                         }
                     },
                 )
-                .tooltip(location)
+                .tooltip(location.clone())
                 .named(format!("{label} in {name}"));
-            let item = row()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .h(px(if resume { 84. } else { 61. }))
-                .px_3()
-                .when(resume, |r| r.bg(cx.theme().muted).rounded(px(7.)))
-                .child(icons::navigation(
-                    Page::Repositories,
-                    cx.theme().muted_foreground,
-                ))
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(short_location),
-                        ),
+            let listed = path.clone();
+            let remove = self
+                .action(
+                    format!("forget-{ix}"),
+                    "Remove",
+                    false,
+                    false,
+                    cx,
+                    move |app, _, cx| app.remove_recent(&listed, cx),
                 )
-                .child(if resume { open } else { open.ghost() });
-            if resume {
-                body = body.child(
-                    column()
-                        .mt_3()
-                        .gap_2()
-                        .child(caption("Last opened", cx))
-                        .child(item),
-                );
-            } else {
-                list = list.child(item);
-            }
+                .ghost()
+                .tooltip("Remove from this list. The folder stays on disk.")
+                .named(format!("Remove {name} from the list"));
+            list = list.child(
+                row()
+                    .min_h(px(52.))
+                    .flex_shrink_0()
+                    .px_5()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{:02}", ix + 1)),
+                    )
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .one_line()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name),
+                                    )
+                                    .when(current, |name| {
+                                        name.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(12.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Open now"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .one_line()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(location),
+                            ),
+                    )
+                    .when(!current, |item| item.child(remove))
+                    .child(open),
+            );
         }
         if matches == 0 {
             list = list.child(empty(
@@ -822,62 +1419,56 @@ impl GitDesk {
                 cx,
             ));
         }
-        if self.recent.len() > 1 || !search.is_empty() {
-            body = body
-                .child(
-                    row()
-                        .mt_3()
-                        .justify_between()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                            if search.is_empty() {
-                                "Other repositories"
-                            } else {
-                                "Search results"
-                            },
-                        ))
-                        .when(self.recent.len() > 1 || !search.is_empty(), |r| {
-                            r.child(
-                                div().w(px(230.)).child(
-                                    Input::new(&self.filter, "Search repositories")
-                                        .prefix(icons::search(cx.theme().muted_foreground)),
-                                ),
-                            )
-                        }),
-                )
-                .child(
-                    column()
-                        .flex_1()
-                        .min_h_0()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(list),
-                );
-        }
-        column().size_full().items_center().child(body)
+        column()
+            .size_full()
+            .min_h_0()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .items_end()
+                    .px_5()
+                    .pt_3()
+                    .pb_3()
+                    .gap_3()
+                    .border_b_2()
+                    .border_color(rule(cx))
+                    .child(title(
+                        plural(self.recent.len(), "repository", "repositories"),
+                        false,
+                    ))
+                    .child(div().flex_1())
+                    .when(self.recent.len() > 1 || !search.is_empty(), |head| {
+                        head.child(
+                            div().w(px(230.)).child(
+                                Input::new(&self.filter, "Search repositories")
+                                    .h(px(34.))
+                                    .prefix(icons::search(cx.theme().muted_foreground)),
+                            ),
+                        )
+                    })
+                    .child(actions),
+            )
+            .child(list)
     }
 
     fn publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session() else {
+            self.report(github::SIGNED_OUT, true, cx);
+            return;
+        };
         let choice = window.prompt(PromptLevel::Warning, "Publish this repository to GitHub?",
-            Some("GitHub CLI will create a private repository on your account and push the current branch."),
+            Some("GitDesk will create a private repository on your account, named after this folder, and push the current branch."),
             &["Cancel", "Publish privately"], cx);
         cx.spawn_in(window, async move |view, cx| {
             if let Ok(1) = choice.await {
                 let _ = view.update_in(cx, |app, w, cx| {
-                    app.mutate("Publishing private repository…", w, cx, |path| {
-                        git::run(
-                            "gh",
-                            path,
-                            &[
-                                "repo",
-                                "create",
-                                "--private",
-                                "--source",
-                                ".",
-                                "--remote",
-                                "origin",
-                                "--push",
-                            ],
-                        )
+                    app.mutate("Publishing private repository…", w, cx, move |path| {
+                        let name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .ok_or("This folder has no name to publish under.")?;
+                        git::publish(path, &github::create_repository(&session, name)?)
                     })
                 });
             }
@@ -885,72 +1476,58 @@ impl GitDesk {
         .detach();
     }
 
+    /// One line of the changed files list. Every row has the same columns: its number, the
+    /// checkbox, the status letter, the path, then the lines added and removed.
     fn file_row(
         &self,
         files: &git::ChangedFiles,
         entry: git::FileRow,
+        number: usize,
+        narrow: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let git::FileRow { index, staged } = entry;
         let file = &files.entries[index];
-        let is_selected = self
-            .current_file
-            .as_ref()
-            .is_some_and(|(f, s)| *s == staged && f.path == file.path);
+        // With a group selected, the highlight marks the group; otherwise the open file.
+        let is_selected = if self.selected.is_empty() {
+            self.current_file
+                .as_ref()
+                .is_some_and(|(f, s)| *s == staged && f.path == file.path)
+        } else {
+            self.selected.contains(&(file.path.clone(), staged))
+        };
+        let (ink, quiet) = row_inks(is_selected, cx);
+        let count = self.group_size(&file.path, staged);
         let conflict = file.has_conflict();
         let mixed = !conflict && file.has_staged() && file.has_work();
         let selection = file.clone();
-        let path = file.path.clone();
+        let target = file.clone();
+        // The row paints hover and selection, so its buttons stay clear on either ground.
+        let clear = || {
+            gpui_component::button::ButtonCustomVariant::new(cx)
+                .color(cx.theme().transparent)
+                .foreground(ink)
+                .hover(cx.theme().transparent)
+                .active(cx.theme().transparent)
+        };
         let stage = Button::new(format!("stage-{staged}-{}", file.path))
             .checked(staged)
-            .ghost()
-            .w(px(30.))
-            .h(px(32.))
+            .custom(clear())
+            .w(px(28.))
+            .h(px(28.))
             .p_0()
-            .tooltip(format!(
-                "{} {}",
-                if staged { "Unstage" } else { "Stage" },
-                file.path
-            ))
+            .tooltip(if count == 1 {
+                format!("{} {}", if staged { "Unstage" } else { "Stage" }, file.path)
+            } else {
+                format!(
+                    "{} {count} selected files",
+                    if staged { "Unstage" } else { "Stage" }
+                )
+            })
             .disabled(self.busy || conflict)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(18.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(if staged {
-                        cx.theme().ring
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .when(staged, |d| {
-                        d.bg(cx.theme().primary).child(icons::glyph(
-                            icons::Glyph::Check,
-                            cx.theme().primary_foreground,
-                        ))
-                    }),
-            )
+            .child(checkbox(staged, is_selected, cx))
             .on_click(cx.listener(move |app, _, window, cx| {
-                let path = path.clone();
-                app.mutate(
-                    if staged {
-                        "Unstaging file…"
-                    } else {
-                        "Staging file…"
-                    },
-                    window,
-                    cx,
-                    move |root| {
-                        if staged {
-                            git::unstage(root, &path)
-                        } else {
-                            git::git(root, &["add", "--", &path])
-                        }
-                    },
-                );
+                app.include(&target, staged, window, cx)
             }));
         let (folder, filename) = file
             .path
@@ -963,8 +1540,17 @@ impl GitDesk {
         } else {
             file.work_tree
         };
-        let (status, color) = file_status(change, cx);
+        let (status, _, _) = file_status(change, cx);
         let layer = if staged { "Staged" } else { "Unstaged" };
+        const PART: f32 = 84.;
+        let lines = files.lines(entry);
+        // Every other column of the row is fixed, so the name takes what is left.
+        let name_width = row_text(
+            narrow,
+            12. + 22. + 8. + 28. + 8. + 18. + 8. + GUTTER
+                + if mixed { PART + 8. } else { 0. }
+                + lines.map_or(0., |lines| line_counts_width(lines) + 8.),
+        );
         let click = Button::new(format!("file-{staged}-{index}"))
             .tooltip(file.path.clone())
             .named(if mixed {
@@ -973,90 +1559,152 @@ impl GitDesk {
                 format!("{}, {status}", file.path)
             })
             .disabled(self.busy)
-            .custom(list_style(is_selected, cx))
+            .custom(clear())
             .justify_start()
-            .h(px(if folder.is_empty() { 35. } else { 46. }))
+            .h(px(ROW - 1.))
+            .px_0()
             .child(
-                column()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(filename.to_owned()),
-                    )
-                    .when(!folder.is_empty(), |c| {
-                        c.child(
+                row()
+                    .gap_0()
+                    .w(px(name_width))
+                    .when(!folder.is_empty(), |path| {
+                        path.child(
                             div()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(cx.theme().muted_foreground)
+                                .min_w_0()
+                                .one_line()
+                                .text_color(quiet)
                                 .child(folder.to_owned()),
                         )
-                    }),
+                        .child(div().flex_shrink_0().text_color(quiet).child("/"))
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .one_line()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(filename.to_owned()),
+                    ),
             )
             .on_click(cx.listener(move |app, _, window, cx| {
-                app.select_file(selection.clone(), staged, window, cx)
+                app.click_file(selection.clone(), staged, window, cx)
             }));
-        div().w_full().pl_2().pr_4().child(
-            row()
-                .w_full()
-                .px_1()
-                .h(px(46.))
-                .when(is_selected, |r| r.bg(cx.theme().accent))
-                .rounded(px(4.))
-                .gap_0()
-                .child(stage)
-                .child(
+        let view = cx.weak_entity();
+        let target = file.clone();
+        let editors = self.editors.clone();
+        let content = row()
+            .w_full()
+            .h(px(ROW))
+            .pl_3()
+            .pr(px(GUTTER))
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_color(ink)
+            .when(is_selected, |r| r.bg(cx.theme().foreground))
+            .when(!is_selected, |r| {
+                r.hover(|style| style.bg(cx.theme().accent))
+            })
+            .child(
+                div()
+                    .w(px(22.))
+                    .flex_shrink_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(11.))
+                    .text_color(quiet)
+                    .child(format!("{number:02}")),
+            )
+            .child(stage)
+            .child(status_box(change, is_selected, cx))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(click))
+            .when(mixed, |r| {
+                r.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(click.w_full().px_1()),
-                )
-                .child(
-                    column()
+                        .w(px(PART))
                         .flex_shrink_0()
-                        .items_end()
-                        .pl_1()
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(color.opacity(0.12))
-                                .text_color(color)
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(status),
-                        )
-                        .when(mixed, |c| {
-                            c.child(caption(layer, cx).text_size(px(12.)).line_height(px(16.)))
+                        .text_right()
+                        .text_size(px(12.))
+                        .text_color(quiet)
+                        .child(if staged {
+                            "staged part"
+                        } else {
+                            "unstaged part"
                         }),
-                ),
-        )
+                )
+            })
+            .children(lines.map(|lines| line_counts(lines, is_selected, cx)));
+        // The id keeps each row's menu state separate inside the virtual list.
+        div()
+            .id(("file-row", index * 2 + usize::from(staged)))
+            .w_full()
+            .child(content.context_menu(move |menu, _, _| {
+                file_menu(menu, &view, &target, staged, count, &editors)
+            }))
     }
 
     fn changes(&self, repo: &git::Snapshot, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Div {
         let staged_count = repo.files.staged_count;
-        let title = if repo.operation.is_some() {
-            format!("{} unresolved", repo.files.conflict_count)
-        } else {
-            format!(
-                "{} files  ·  {} staged",
-                grouped_count(repo.files.entries.len()),
-                grouped_count(staged_count)
-            )
-        };
         let count = repo.files.visible().len();
+        let has_work = repo.files.entries.iter().any(|file| file.has_work());
+        let all_staged = staged_count > 0 && !has_work;
+        // Whole-list actions are off while a filter hides files they would still change.
+        let blocked = repo.operation.is_some()
+            || repo.files.conflict_count != 0
+            || !self.filter.read(cx).value().is_empty();
+        let stage_all = Button::new("stage-all")
+            .checked(all_staged)
+            .ghost()
+            .w(px(28.))
+            .h(px(28.))
+            .p_0()
+            .tooltip(if all_staged {
+                "Unstage all files"
+            } else {
+                "Stage all files"
+            })
+            .disabled(self.busy || blocked || repo.files.entries.is_empty())
+            .child(checkbox(all_staged, false, cx))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.mutate(
+                    if all_staged {
+                        "Unstaging files…"
+                    } else {
+                        "Staging files…"
+                    },
+                    window,
+                    cx,
+                    move |root| {
+                        if all_staged {
+                            git::unstage(root, &[".".to_owned()])
+                        } else {
+                            git::git(root, &["add", "--all"])
+                        }
+                    },
+                );
+            }));
+        let short = viewport.height < px(740.);
+        let narrow = viewport.width < px(1080.);
+        let expanded = self.more_commit;
+        // The column heads sit over the same columns as every row beneath them.
+        let heads = row()
+            .h(px(30.))
+            .flex_shrink_0()
+            .pl_3()
+            .pr(px(GUTTER))
+            .gap_2()
+            .border_b_1()
+            .border_color(rule(cx))
+            .text_size(px(12.))
+            .text_color(cx.theme().muted_foreground)
+            .child(div().w(px(22.)).flex_shrink_0().child("No."))
+            .child(stage_all)
+            .child(div().flex_1().min_w_0().child("File"))
+            .when(repo.files.staged_lines.is_some(), |r| r.child("Lines"));
         let mut files = column()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(section(title, cx));
+            .when(!repo.files.entries.is_empty(), |files| files.child(heads));
         if count == 0 {
             files = files.child(section(
                 if repo.files.entries.is_empty() {
@@ -1067,22 +1715,26 @@ impl GitDesk {
                 cx,
             ));
         } else {
-            let render = cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
+            let render = cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
                 let Some(repo) = app.repo.as_ref() else {
                     return Vec::new();
                 };
+                let first = range.start;
                 repo.files
                     .visible()
                     .get(range)
                     .unwrap_or_default()
                     .iter()
-                    .map(|&row| app.file_row(&repo.files, row, cx))
+                    .enumerate()
+                    .map(|(offset, &row)| app.file_row(&repo.files, row, first + offset + 1, narrow, cx))
                     .collect()
             });
+            // The list is as tall as its rows, so the total sits right under the last one,
+            // and it gives way first when the window is short.
             files = files.child(
                 div()
                     .relative()
-                    .flex_1()
+                    .h(px(count as f32 * ROW))
                     .min_h_0()
                     .overflow_hidden()
                     .child(
@@ -1093,53 +1745,81 @@ impl GitDesk {
                     .vertical_scrollbar(&self.file_scroll),
             );
         }
-        let short = viewport.height < px(740.);
-        let narrow = viewport.width < px(1080.);
-        let expanded = self.more_commit;
+        if repo.operation.is_none() && !repo.files.entries.is_empty() {
+            files = files.child(
+                row()
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .pl_3()
+                    .pr(px(GUTTER))
+                    .justify_between()
+                    .border_t_2()
+                    .border_color(rule(cx))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(readable(
+                        "staged-total",
+                        if staged_count == 0 {
+                            "Nothing staged".to_owned()
+                        } else {
+                            format!("Staged · {}", plural(staged_count, "file", "files"))
+                        },
+                    ))
+                    .children(
+                        repo.files
+                            .staged_lines
+                            .filter(|_| staged_count > 0)
+                            .map(|lines| line_counts(lines, false, cx)),
+                    ),
+            );
+        }
+        let summary_length = self.message.read(cx).value().chars().count();
         let mut commit = column()
             .p_3()
             .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .when(repo.operation.is_none(), |panel| {
                 panel
                     .child(
                         row()
-                            .justify_between()
                             .child(
                                 div()
+                                    .flex_1()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(readable("commit-label", "Commit message")),
+                                    .text_size(px(13.))
+                                    .child(readable("commit-label", "Summary")),
                             )
                             .child(
-                                self.action(
-                                    "commit-options",
-                                    if expanded { "Fewer options" } else { "Options" },
-                                    false,
-                                    false,
-                                    cx,
-                                    |app, _, cx| {
-                                        app.more_commit = !app.more_commit;
-                                        cx.notify();
-                                    },
-                                )
-                                .ghost()
-                                .small()
-                                .h(px(26.))
-                                .px_1(),
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(12.))
+                                    .text_color(if summary_length > SUMMARY_LENGTH {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(readable(
+                                        "summary-length",
+                                        format!("{summary_length} / {SUMMARY_LENGTH}"),
+                                    )),
                             ),
                     )
                     .child(
                         Input::new(&self.message, "Commit summary")
-                            .h(px(38.))
+                            .h(px(36.))
                             .disabled(self.busy),
                     )
+                    .when(expanded || !short, |panel| {
+                        panel.child(
+                            Input::new(&self.description, "Description")
+                                .h(px(if expanded { 76. } else { 54. }))
+                                .disabled(self.busy),
+                        )
+                    })
                     .when(expanded, |panel| {
                         panel
                             .when(self.show_coauthor, |panel| {
-                                panel.child(div().child("Co-author")).child(
+                                panel.child(
                                     Input::new(&self.coauthor, "Co-author")
-                                        .h(px(38.))
+                                        .h(px(36.))
                                         .disabled(self.busy),
                                 )
                             })
@@ -1162,12 +1842,6 @@ impl GitDesk {
                                     .px_0(),
                                 )
                             })
-                            .child(div().child("Description"))
-                            .child(
-                                Input::new(&self.description, "Description")
-                                    .h(px(76.))
-                                    .disabled(self.busy),
-                            )
                     })
             });
         if let Some(operation) = repo.operation {
@@ -1179,12 +1853,21 @@ impl GitDesk {
                 .child(
                     self.action(
                         "commit",
-                        format!("Commit to {}", repo.branch),
+                        if staged_count == 0 {
+                            format!("Commit to {}", repo.branch)
+                        } else {
+                            format!(
+                                "Commit {} to {}",
+                                plural(staged_count, "file", "files"),
+                                repo.branch
+                            )
+                        },
                         true,
                         staged_count == 0 || self.message.read(cx).value().trim().is_empty(),
                         cx,
                         |app, w, cx| app.commit(false, w, cx),
                     )
+                    .h(px(42.))
                     .w_full(),
                 )
                 .when(expanded, |panel| {
@@ -1206,42 +1889,61 @@ impl GitDesk {
                                 words(&["stash", "push", "--include-untracked"]),
                                 Some("Save the working changes to a stash?"),
                                 cx,
+                            ))
+                            .child(self.action(
+                                "discard-all",
+                                "Discard all…",
+                                false,
+                                !has_work || blocked,
+                                cx,
+                                |app, w, cx| app.discard_all(w, cx),
                             )),
                     )
-                });
-        }
-        let pane = column()
-            .w(px(if narrow { 260. } else { 305. }))
-            .bg(cx.theme().muted)
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(
-                column()
-                    .when(short, |p| p.gap_2().p_2())
-                    .when(!short, |p| p.gap_3().p_4())
-                    .child(heading(if repo.operation.is_some() {
-                        "Resolve conflicts"
-                    } else {
-                        "Changed files"
-                    }))
-                    .when(
-                        !short && repo.operation.is_none() && !repo.files.entries.is_empty(),
-                        |pane| {
-                            pane.child(caption("Check the files to include in your commit.", cx))
+                })
+                .child(
+                    self.action(
+                        "commit-options",
+                        if expanded {
+                            "Fewer options"
+                        } else {
+                            "More options"
+                        },
+                        false,
+                        false,
+                        cx,
+                        |app, _, cx| {
+                            app.more_commit = !app.more_commit;
+                            cx.notify();
                         },
                     )
-                    .child(
-                        Input::new(&self.filter, format!("Filter {}", self.page.label()))
-                            .h(px(38.))
-                            .prefix(icons::search(cx.theme().muted_foreground)),
-                    ),
-            )
+                    .ghost()
+                    .small()
+                    .h(px(24.)),
+                );
+        }
+        let pane = sidebar(narrow, cx)
+            .child(self.list_head(
+                if repo.operation.is_some() {
+                    "Resolve conflicts".to_owned()
+                } else {
+                    plural(repo.files.entries.len(), "changed file", "changed files")
+                },
+                if repo.operation.is_some() {
+                    format!("{} unresolved", repo.files.conflict_count)
+                } else {
+                    format!("{} staged", grouped_count(staged_count))
+                },
+                format!("Filter {}", self.page.label()),
+                cx,
+            ))
             .child(files)
             .child(
                 column()
                     .id("commit-composer")
                     .flex_shrink_0()
+                    .bg(cx.theme().muted)
+                    .border_t_2()
+                    .border_color(rule(cx))
                     .when(short, |c| {
                         c.max_h(viewport.height * if expanded { 0.47 } else { 0.40 })
                     })
@@ -1254,9 +1956,7 @@ impl GitDesk {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .when(narrow, |p| p.p_2().gap_1())
-                .when(!narrow, |p| p.p_4().gap_2())
-                .child(self.change_details(narrow, cx)),
+                .child(self.change_details(repo, narrow, cx)),
         )
     }
 
@@ -1302,37 +2002,112 @@ impl GitDesk {
         actions
     }
 
-    fn change_details(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    /// Where the open change is headed: the last commits on this branch, then the commit
+    /// being staged. A filled stop has reached the remote.
+    fn tracking_strip(&self, repo: &git::Snapshot, narrow: bool, cx: &App) -> Div {
+        let theme = cx.theme();
+        let ink = theme.foreground;
+        let stop = |filled: bool, color: Hsla| {
+            div()
+                .size(px(10.))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_2()
+                .border_color(color)
+                .when(filled, |d| d.bg(color))
+        };
+        let mut strip = row()
+            .h(px(38.))
+            .flex_shrink_0()
+            .px_5()
+            .gap_2()
+            .bg(theme.muted)
+            .text_size(px(13.))
+            .overflow_hidden();
+        for commit in repo
+            .commits
+            .iter()
+            .take(if narrow { 1 } else { 2 })
+            .rev()
+        {
+            let local = repo.unpushed.contains(&commit.id);
+            strip = strip
+                .child(stop(!local, ink))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme.mono_font_family.clone())
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(12.))
+                        .child(commit.short.clone()),
+                )
+                .child(div().flex_1().min_w_0().one_line().child(if local {
+                    format!("{} · not pushed", commit.subject)
+                } else {
+                    commit.subject.clone()
+                }))
+                .child(div().w(px(24.)).h(px(2.)).flex_shrink_0().bg(ink));
+        }
+        let staged = repo.files.staged_count;
+        let next = if let Some(operation) = repo.operation {
+            format!("{operation} in progress")
+        } else if staged > 0 {
+            format!("{} staged, not committed", plural(staged, "file", "files"))
+        } else if repo.files.entries.is_empty() {
+            "no changes".to_owned()
+        } else {
+            "nothing staged yet".to_owned()
+        };
+        strip
+            .child(stop(false, theme.primary))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Next"),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(readable("next-commit", next)),
+            )
+    }
+
+    fn change_details(&self, repo: &git::Snapshot, narrow: bool, cx: &mut Context<Self>) -> Div {
         let Some((file, staged)) = &self.current_file else {
-            if self
-                .repo
-                .as_ref()
-                .is_some_and(|r| r.files.entries.is_empty())
-            {
+            if repo.files.entries.is_empty() {
                 return column()
                     .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .gap_3()
-                    .child(heading("No local changes"))
-                    .child(caption(
-                        "Edits you make in this folder will appear here.",
-                        cx,
-                    ))
-                    .child(self.action(
-                        "clean-history",
-                        "View commit history",
-                        false,
-                        false,
-                        cx,
-                        |app, w, cx| app.navigate(Page::History, w, cx),
-                    ));
+                    .child(self.tracking_strip(repo, narrow, cx))
+                    .child(
+                        column()
+                            .flex_1()
+                            .justify_center()
+                            .items_center()
+                            .gap_3()
+                            .child(heading("No local changes"))
+                            .child(caption(
+                                "Edits you make in this folder will appear here.",
+                                cx,
+                            ))
+                            .child(self.action(
+                                "clean-history",
+                                "View commit history",
+                                false,
+                                false,
+                                cx,
+                                |app, w, cx| app.navigate(Page::History, w, cx),
+                            )),
+                    );
             }
-            return div().flex_1().child(empty(
-                "Review changes",
-                "Select a changed file to review its diff.",
-                cx,
-            ));
+            return column()
+                .flex_1()
+                .child(self.tracking_strip(repo, narrow, cx))
+                .child(empty(
+                    "Review changes",
+                    "Select a changed file to review its diff.",
+                    cx,
+                ));
         };
         let file = file.clone();
         let staged = *staged;
@@ -1346,32 +2121,56 @@ impl GitDesk {
             } else {
                 self.split
             };
+        let lines = repo
+            .files
+            .entries
+            .iter()
+            .position(|entry| entry.path == file.path)
+            .and_then(|index| repo.files.lines(git::FileRow { index, staged }));
         let mut toolbar = row()
             .flex_wrap()
+            .flex_shrink_0()
+            .min_h(px(if narrow { 56. } else { 68. }))
+            .px_5()
             .py_2()
-            .gap_2()
+            .gap_x_3()
+            .gap_y_1()
             .child(
-                column()
-                    .flex_1()
+                row()
+                    .gap_0()
                     .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(if narrow { 20. } else { 24. }))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(readable("selected-filename", filename.to_owned())),
-                    )
-                    .when(!folder.is_empty(), |p| {
-                        p.child(
+                    .font_family(DISPLAY)
+                    .text_size(px(if narrow { 24. } else { 30. }))
+                    .line_height(px(if narrow { 28. } else { 34. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(!folder.is_empty(), |path| {
+                        path.child(
                             div()
-                                .truncate()
-                                .text_sm()
+                                .min_w_0()
+                                .one_line()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(folder.to_owned()),
+                                .child(format!("{folder}/")),
                         )
                     })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .one_line()
+                            .child(readable("selected-filename", filename.to_owned())),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(status_box(
+                        if file.has_conflict() { 'U' } else { status },
+                        false,
+                        cx,
+                    ))
                     .child(caption(
                         match (status, staged) {
+                            _ if file.has_conflict() => "Conflict",
                             ('D', true) => "Staged deletion",
                             ('D', false) => "Deleted file",
                             ('A', true) => "Staged addition",
@@ -1380,76 +2179,75 @@ impl GitDesk {
                             _ => "Working tree changes",
                         },
                         cx,
-                    )),
+                    ))
+                    .children(lines.map(|lines| line_counts(lines, false, cx))),
             )
+            .child(div().flex_1())
+            .when(!one_sided && !file.has_conflict(), |bar| {
+                let view = |label: &'static str, on: bool, cx: &mut Context<Self>| {
+                    self.action(
+                        label.to_lowercase(),
+                        label,
+                        false,
+                        false,
+                        cx,
+                        move |app, _, cx| {
+                            if narrow {
+                                app.compact_split = on;
+                            } else {
+                                app.split = on;
+                            }
+                            cx.notify();
+                        },
+                    )
+                    .custom(list_style(split == on, cx))
+                    .selection(split == on)
+                    .rounded(px(0.))
+                    .h(px(32.))
+                };
+                bar.child(
+                    row()
+                        .gap_0()
+                        .flex_shrink_0()
+                        .border_1()
+                        .border_color(cx.theme().input)
+                        .rounded(px(3.))
+                        .overflow_hidden()
+                        .child(view("Unified", false, cx))
+                        .child(view("Split", true, cx)),
+                )
+            })
             .when(!file.has_conflict(), |bar| {
                 bar.child(
                     self.action(
-                        "diff-options",
-                        if self.show_diff_options {
-                            "Close options"
+                        "whitespace",
+                        if self.whitespace {
+                            "Show whitespace"
                         } else {
-                            "Diff options"
+                            "Ignore whitespace"
                         },
                         false,
                         false,
                         cx,
-                        |app, _, cx| {
-                            app.show_diff_options = !app.show_diff_options;
-                            cx.notify();
+                        move |app, w, cx| {
+                            app.whitespace = !app.whitespace;
+                            app.select_file(whitespace_file.clone(), staged, w, cx);
                         },
                     )
-                    .ghost()
-                    .small(),
+                    .ghost(),
                 )
+            })
+            .child({
+                let view = cx.weak_entity();
+                let target = file.clone();
+                let editors = self.editors.clone();
+                let count = self.group_size(&file.path, staged);
+                menu_button("file-actions", "File actions", cx)
+                    .disabled(self.busy)
+                    .dropdown_menu(move |menu, _, _| {
+                        file_menu(menu, &view, &target, staged, count, &editors)
+                    })
             });
-        let options = self.show_diff_options.then(|| {
-            row()
-                .flex_wrap()
-                .gap_1()
-                .pb_2()
-                .when(!one_sided, |r| {
-                    r.child(
-                        self.action("unified", "Unified", false, false, cx, move |app, _, cx| {
-                            if narrow {
-                                app.compact_split = false;
-                            } else {
-                                app.split = false;
-                            }
-                            cx.notify();
-                        })
-                        .custom(list_style(!split, cx))
-                        .selection(!split),
-                    )
-                    .child(
-                        self.action("split", "Split", false, false, cx, move |app, _, cx| {
-                            if narrow {
-                                app.compact_split = true;
-                            } else {
-                                app.split = true;
-                            }
-                            cx.notify();
-                        })
-                        .custom(list_style(split, cx))
-                        .selection(split),
-                    )
-                })
-                .child(self.action(
-                    "whitespace",
-                    if self.whitespace {
-                        "Show whitespace"
-                    } else {
-                        "Ignore whitespace"
-                    },
-                    false,
-                    false,
-                    cx,
-                    move |app, w, cx| {
-                        app.whitespace = !app.whitespace;
-                        app.select_file(whitespace_file.clone(), staged, w, cx);
-                    },
-                ))
-        });
         if self.details.title.is_empty() {
             toolbar = toolbar.child(self.action("load-diff", "Load diff", false, false, cx, {
                 let file = file.clone();
@@ -1477,20 +2275,20 @@ impl GitDesk {
                 ))
                 .child(self.action(
                     "reveal-conflict",
-                    if self.editor.is_some() {
-                        "Open in editor"
-                    } else {
+                    if self.editors.is_empty() {
                         "Open file"
+                    } else {
+                        "Open in editor"
                     },
                     false,
                     false,
                     cx,
                     move |app, w, cx| {
                         let path = path.clone();
-                        if app.editor.is_some()
+                        if !app.editors.is_empty()
                             && let Some(root) = app.root()
                         {
-                            app.launch_editor(root.join(&path), w, cx);
+                            app.launch_editor(None, root.join(&path), w, cx);
                             return;
                         }
                         app.external("Opening file…", w, cx, move |root| {
@@ -1594,9 +2392,11 @@ impl GitDesk {
             ["Staged version", "Working copy"]
         };
         let header = row()
-            .h(px(29.))
+            .gap_0()
+            .h(px(26.))
             .flex_shrink_0()
-            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .children(labels.into_iter().map(|label| {
                 div()
                     .w_1_2()
@@ -1610,15 +2410,12 @@ impl GitDesk {
             .min_h_0()
             .min_w_0()
             .child(toolbar)
-            .children(options)
+            .child(self.tracking_strip(repo, narrow, cx))
             .child(
                 column()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(cx.theme().border)
                     .when(split, |panel| panel.child(header))
                     .child(self.patch_view(
                         "change-patch",
@@ -1669,7 +2466,7 @@ impl GitDesk {
                 .resolve_font(&font(cx.theme().mono_font_family.clone()));
             let advance = cx
                 .text_system()
-                .advance(font_id, px(15.), '0')
+                .advance(font_id, px(CODE_SIZE), '0')
                 .map(|s| s.width)
                 .unwrap_or(px(9.));
             let single_gutter = key == "change-patch"
@@ -1761,25 +2558,47 @@ impl GitDesk {
             stage && index.single_file && !(index.truncated && h + 1 == index.hunks.len());
         if first == hunk.start {
             return row()
-                .bg(cx.theme().muted)
+                .min_h(px(32.))
                 .px_3()
-                .py_1()
+                .border_t_2()
+                .border_color(rule(cx))
+                .font_family(cx.theme().font_family.clone())
                 .child(
                     div()
                         .flex_1()
-                        .truncate()
-                        .text_sm()
+                        .one_line()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
                         .child(line_text(first).to_owned()),
                 )
                 .when(can_stage, |r| {
-                    r.child(self.action(
-                        format!("hunk-{h}"),
-                        "Stage hunk",
-                        false,
-                        false,
-                        cx,
-                        move |app, w, cx| app.stage_selection(&source, h, None, w, cx),
-                    ))
+                    let discarded = source.clone();
+                    r.child(
+                        self.action(
+                            format!("discard-hunk-{h}"),
+                            "Discard hunk",
+                            false,
+                            false,
+                            cx,
+                            move |app, w, cx| app.discard_hunk(&discarded, h, w, cx),
+                        )
+                        .ghost()
+                        .small()
+                        .h(px(24.)),
+                    )
+                    .child(
+                        self.action(
+                            format!("hunk-{h}"),
+                            "Stage hunk",
+                            false,
+                            false,
+                            cx,
+                            move |app, w, cx| app.stage_selection(&source, h, None, w, cx),
+                        )
+                        .small()
+                        .h(px(24.)),
+                    )
                 });
         }
         let cell = |i: usize, other: Option<usize>, gutters: &[Option<u32>]| {
@@ -1808,7 +2627,8 @@ impl GitDesk {
                     Button::new(format!("line-{}-{h}-{offset}", self.details.title))
                         .ghost()
                         .p_0()
-                        .size(px(23.))
+                        .w(px(23.))
+                        .h(px(CODE_ROW))
                         .disabled(self.busy)
                         .tooltip(format!(
                             "Stage line {}",
@@ -1819,10 +2639,11 @@ impl GitDesk {
                         ))
                         .child(
                             div()
-                                .size(px(14.))
+                                .size(px(12.))
                                 .border_1()
-                                .border_color(cx.theme().muted_foreground)
-                                .rounded(px(3.)),
+                                .border_color(cx.theme().foreground)
+                                .bg(cx.theme().background)
+                                .rounded(px(2.)),
                         )
                         .on_click(cx.listener(move |app, _, w, cx| {
                             app.stage_selection(&source, h, Some(offset), w, cx)
@@ -1861,6 +2682,38 @@ impl GitDesk {
         r
     }
 
+    /// The patch for a hunk or one of its lines, if the diff on screen is still the one clicked.
+    fn selection_patch(
+        &mut self,
+        source: &std::rc::Rc<str>,
+        h: usize,
+        offset: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (file, false) = self.current_file.as_ref()? else {
+            return None;
+        };
+        if !std::rc::Rc::ptr_eq(source, &self.details.text)
+            || self.busy
+            || file.path != self.details.title
+            || self.whitespace
+        {
+            return None;
+        }
+        let patch = self
+            .details
+            .patch
+            .stage_patch(&self.details.text, h, offset);
+        if patch.is_none() {
+            self.report(
+                "This selection needs more patch context. Use the whole file instead.",
+                true,
+                cx,
+            );
+        }
+        patch
+    }
+
     fn stage_selection(
         &mut self,
         source: &std::rc::Rc<str>,
@@ -1869,45 +2722,95 @@ impl GitDesk {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((file, false)) = &self.current_file else {
-            return;
-        };
-        if !std::rc::Rc::ptr_eq(source, &self.details.text)
-            || self.busy
-            || file.path != self.details.title
-            || self.whitespace
-        {
-            return;
+        if let Some(patch) = self.selection_patch(source, h, offset, cx) {
+            self.mutate("Staging changes…", w, cx, move |root| {
+                git::stage_patch(root, &patch)
+            });
         }
-        let Some(patch) = self
-            .details
-            .patch
-            .stage_patch(&self.details.text, h, offset)
-        else {
-            self.report(
-                "This selection needs more patch context. Stage the file instead.",
+    }
+
+    fn discard_hunk(
+        &mut self,
+        source: &std::rc::Rc<str>,
+        h: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(patch) = self.selection_patch(source, h, None, cx) {
+            self.ask(
+                "Discard this hunk?",
+                "These unstaged lines will be permanently removed from the file.",
+                "Discard",
+                w,
+                cx,
+                move |app, w, cx| {
+                    app.mutate("Discarding hunk…", w, cx, move |root| {
+                        git::discard_patch(root, &patch)
+                    })
+                },
+            );
+        }
+    }
+
+    /// Opens GitHub's form for a pull request from the current branch.
+    pub(super) fn create_pull_request(&mut self, cx: &mut Context<Self>) {
+        let branch = self.repo.as_ref().map(|repo| repo.branch.clone());
+        self.view_on_github(
+            &format!(
+                "/compare/{}?expand=1",
+                github::encoded(&branch.unwrap_or_default())
+            ),
+            cx,
+        );
+    }
+
+    /// Opens a page of this repository on github.com: `path` is added to its address.
+    pub(super) fn view_on_github(&mut self, path: &str, cx: &mut Context<Self>) {
+        match self.github_slug() {
+            Some(slug) => {
+                cx.open_url(&github::page(&slug, path));
+                self.report("Opened GitHub in your browser.", false, cx);
+            }
+            None => self.report(
+                "The origin remote of this repository is not on github.com.",
                 true,
                 cx,
-            );
-            return;
-        };
-        self.mutate("Staging changes…", w, cx, move |root| {
-            git::stage_patch(root, &patch)
+            ),
+        }
+    }
+
+    /// Shows a repository file in the file manager, or the repository folder itself.
+    pub(super) fn reveal(
+        &mut self,
+        file: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external("Opening file manager…", window, cx, move |root| {
+            match file.map(|file| root.join(file)) {
+                Some(path) if path.exists() => reveal_local(&path),
+                Some(path) => open_local(path.parent().unwrap_or(root)),
+                None => open_local(root),
+            }
         });
     }
 
+    pub(super) fn open_terminal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.external("Opening terminal…", window, cx, open_terminal);
+    }
+
+    /// History is the tracking record: one stop per commit on a single track. A filled stop
+    /// has reached the remote; a hollow one is still local.
     fn history(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
+        const STOP: f32 = 52.;
         let query = self.filter.read(cx).value().to_lowercase();
         let mut list = column()
             .id("history-list")
             .size_full()
-            .items_start()
-            .px_2()
-            .pr_4()
-            .pb_4()
-            .overflow_scroll()
+            .overflow_y_scroll()
             .track_scroll(&self.commit_scroll);
         let mut matches = 0;
+        let last = repo.commits.len().saturating_sub(1);
         for (ix, commit) in repo.commits.iter().enumerate().filter(|(_, c)| {
             [&c.subject, &c.author, &c.short]
                 .iter()
@@ -1916,35 +2819,95 @@ impl GitDesk {
             matches += 1;
             let entry = commit.clone();
             let active = self.history_id.as_ref() == Some(&commit.id);
+            let local = repo.unpushed.contains(&commit.id);
+            let (ink, quiet) = row_inks(active, cx);
+            let paper = if active {
+                cx.theme().foreground
+            } else {
+                cx.theme().background
+            };
+            // The track runs through the row; it starts at the newest stop and ends at the oldest.
+            let track = div()
+                .relative()
+                .w(px(22.))
+                .h(px(STOP))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .w(px(2.))
+                        .top(px(if ix == 0 { STOP / 2. } else { 0. }))
+                        .bottom(px(if ix == last { STOP / 2. } else { 0. }))
+                        .bg(ink),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(5.))
+                        .top(px(STOP / 2. - 6.))
+                        .size(px(12.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(ink)
+                        .bg(if local { paper } else { ink }),
+                );
             list = list.child(
                 Button::new(format!("commit-{ix}"))
                     .tooltip(commit.subject.clone())
-                    .named(commit.subject.clone())
+                    .named(if local {
+                        format!("{}, not pushed", commit.subject)
+                    } else {
+                        commit.subject.clone()
+                    })
                     .selection(active)
                     .custom(list_style(active, cx))
                     .disabled(self.busy)
                     .justify_start()
-                    .min_w_full()
-                    .h(px(58.))
-                    .px_3()
+                    .w_full()
+                    .h(px(STOP))
+                    .pl_3()
+                    .pr(px(GUTTER))
+                    .rounded(px(0.))
                     .child(
-                        column()
-                            .min_w_0()
-                            .min_w_full()
-                            .gap_1()
+                        row()
+                            .w(px(row_text(compact, 12. + GUTTER)))
+                            .gap_3()
+                            .child(track)
                             .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(commit.subject.clone()),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{}  ·  {}", commit.author, commit.date)),
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .one_line()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(commit.subject.clone()),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap_2()
+                                            .text_size(px(12.))
+                                            .text_color(quiet)
+                                            .child(div().flex_1().min_w_0().one_line().child(
+                                                if local {
+                                                    format!(
+                                                        "{} · {} · not pushed",
+                                                        commit.author, commit.date
+                                                    )
+                                                } else {
+                                                    format!("{} · {}", commit.author, commit.date)
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .child(commit.short.clone()),
+                                            ),
+                                    ),
                             ),
                     )
                     .on_click(cx.listener(move |app, _, w, cx| app.select_commit(&entry, w, cx))),
@@ -1960,21 +2923,26 @@ impl GitDesk {
                 cx,
             ));
         }
-        let sidebar = column()
-            .w(px(if compact { 260. } else { 305. }))
-            .flex_shrink_0()
-            .bg(cx.theme().muted)
-            .border_r_1()
-            .border_color(cx.theme().border)
+        let sidebar = sidebar(compact, cx)
             .child(
-                column()
-                    .p_4()
-                    .gap_3()
-                    .child(heading("Commit history"))
-                    .child(
-                        Input::new(&self.filter, "Filter commits")
-                            .prefix(icons::search(cx.theme().muted_foreground)),
-                    ),
+                self.list_head(
+                    if repo.commits.len() == 200 {
+                        "Latest 200 commits".to_owned()
+                    } else {
+                        plural(repo.commits.len(), "commit", "commits")
+                    },
+                    if repo.upstream.is_empty() {
+                        "No upstream".to_owned()
+                    } else if repo.unpushed.is_empty() {
+                        "All pushed".to_owned()
+                    } else {
+                        format!("{} not pushed", repo.unpushed.len())
+                    },
+                    "Filter commits",
+                    cx,
+                )
+                .border_b_1()
+                .border_color(rule(cx)),
             )
             .child(
                 div()
@@ -1984,29 +2952,33 @@ impl GitDesk {
                     .min_w_0()
                     .overflow_hidden()
                     .child(list)
-                    .scrollbar(
-                        &self.commit_scroll,
-                        gpui_component::scroll::ScrollbarAxis::Both,
-                    ),
+                    .vertical_scrollbar(&self.commit_scroll),
             )
             .child(
-                self.action(
-                    "history-graph",
-                    if self.show_graph {
-                        "Hide branch graph"
-                    } else {
-                        "Show branch graph"
-                    },
-                    false,
-                    repo.commits.is_empty(),
-                    cx,
-                    |app, _, cx| {
-                        app.show_graph = !app.show_graph;
-                        cx.notify();
-                    },
-                )
-                .ghost()
-                .m_2(),
+                row()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        self.action(
+                            "history-graph",
+                            if self.show_graph {
+                                "Hide branch graph"
+                            } else {
+                                "Show branch graph"
+                            },
+                            false,
+                            repo.commits.is_empty(),
+                            cx,
+                            |app, _, cx| {
+                                app.show_graph = !app.show_graph;
+                                cx.notify();
+                            },
+                        )
+                        .ghost(),
+                    ),
             );
         let render_files = cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
             range
@@ -2053,14 +3025,23 @@ impl GitDesk {
             let view = cx.weak_entity();
             let can_undo = repo.commits.first().is_some_and(|c| c.id == sha)
                 && (repo.upstream.is_empty() || repo.ahead > 0);
-            actions = actions.child(gpui_component::button::Button::new("commit-actions").outline().label("Commit actions…").disabled(self.busy)
+            actions = actions.child(menu_button("commit-actions", "Commit actions", cx).disabled(self.busy)
                 .dropdown_menu(move |menu,_,_| {
                     let copy = sha.clone();
                     let tag = sha.clone();
-                    let target = view.clone();
                     let mut menu = menu
                         .item(PopupMenuItem::new("Copy commit SHA").on_click(move |_,_,cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                        .item(PopupMenuItem::new("Create tag").on_click(move |_,w,cx| {let _ = target.update(cx, |app,cx| app.open_form(Form::NewTag(tag.clone()),w,cx));}));
+                        .item(menu_item(&view, "Create tag", move |app, w, cx| {
+                            app.open_form(Form::NewTag(tag.clone()), w, cx)
+                        }))
+                        .item(menu_item(&view, "Create branch from commit", {
+                            let sha = sha.clone();
+                            move |app, w, cx| app.open_form(Form::NewBranch(Some(sha.clone())), w, cx)
+                        }))
+                        .item(menu_item(&view, "View on GitHub", {
+                            let sha = sha.clone();
+                            move |app, _, cx| app.view_on_github(&format!("/commit/{sha}"), cx)
+                        }));
                     for (label,args,prompt) in [
                         ("Checkout commit", words(&["switch","--detach",&sha]),"Check out this commit in detached HEAD?"),
                         ("Cherry-pick", words(&["cherry-pick",&sha]),"Apply this commit to the current branch?"),
@@ -2080,72 +3061,109 @@ impl GitDesk {
 
         let mut detail = column().flex_1().min_w_0().min_h_0().overflow_hidden();
         if self.show_graph {
-            detail = detail.child(crate::branch_path::strip(
-                &repo.commits,
-                &repo.branch,
-                compact,
-                cx,
-            ));
-            if !repo.tags.is_empty() {
-                detail = detail.child(caption(
-                    format!(
-                        "Tags · {}",
-                        repo.tags
-                            .iter()
-                            .take(5)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    cx,
-                ));
-            }
+            detail = detail.child(
+                column()
+                    .px_5()
+                    .pt_3()
+                    .gap_1()
+                    .child(crate::branch_path::strip(
+                        &repo.commits,
+                        &repo.branch,
+                        compact,
+                        cx,
+                    ))
+                    .when(!repo.tags.is_empty(), |graph| {
+                        graph.child(caption(
+                            format!(
+                                "Tags · {}",
+                                repo.tags
+                                    .iter()
+                                    .take(5)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            cx,
+                        ))
+                    }),
+            );
         }
         if let Some(commit) = repo
             .commits
             .iter()
             .find(|c| self.history_id.as_ref() == Some(&c.id))
         {
+            let local = repo.unpushed.contains(&commit.id);
             detail = detail
                 .child(
                     column()
                         .id("commit-description")
                         .max_h(relative(0.32))
+                        .flex_shrink_0()
                         .overflow_y_scrollbar()
                         .h_auto()
-                        .p_4()
+                        .px_5()
+                        .py_3()
                         .gap_2()
                         .child(heading(commit.subject.clone()))
                         .child(
                             row()
                                 .flex_wrap()
+                                .gap_x_3()
                                 .child(caption(
-                                    format!(
-                                        "{}  ·  {}  ·  {}",
-                                        commit.author, commit.date, commit.short
-                                    ),
+                                    format!("{} · {}", commit.author, commit.date),
                                     cx,
                                 ))
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(12.))
+                                        .child(readable("commit-short", commit.short.clone())),
+                                )
+                                .when(!repo.upstream.is_empty(), |meta| {
+                                    meta.child(
+                                        row()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .size(px(10.))
+                                                    .rounded_full()
+                                                    .border_2()
+                                                    .border_color(cx.theme().foreground)
+                                                    .when(!local, |stop| {
+                                                        stop.bg(cx.theme().foreground)
+                                                    }),
+                                            )
+                                            .child(caption(
+                                                if local {
+                                                    "Not pushed".to_owned()
+                                                } else {
+                                                    format!("On {}", repo.upstream)
+                                                },
+                                                cx,
+                                            )),
+                                    )
+                                })
                                 .child(div().flex_1())
                                 .child(actions),
                         )
                         .when(!self.details.commit_body.is_empty(), |p| {
-                            p.child(div().text_sm().child(self.details.commit_body.clone()))
+                            p.child(div().child(self.details.commit_body.clone()))
                         }),
                 )
                 .when_some(self.details.commit_file.as_ref(), |p, path| {
                     let count = self.details.commit_files.len();
                     p.child(
                         row()
-                            .px_4()
-                            .py_1()
+                            .flex_shrink_0()
+                            .min_h(px(38.))
+                            .px_5()
                             .bg(cx.theme().muted)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_sm()
+                                    .one_line()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(readable("history-selected-file", path.clone())),
                             )
@@ -2166,8 +3184,8 @@ impl GitDesk {
                                             cx.notify();
                                         },
                                     )
-                                    .ghost()
-                                    .small(),
+                                    .small()
+                                    .h(px(26.)),
                                 )
                             }),
                     )
@@ -2197,7 +3215,7 @@ impl GitDesk {
 
     fn branches(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
         let query = self.filter.read(cx).value().to_lowercase();
-        let mut list = scroller("ref-list").pr_3();
+        let mut list = scroller("ref-list");
         let mut matched = false;
         for (remote, names) in [(false, &repo.local), (true, &repo.remote)] {
             let mut names = names
@@ -2219,46 +3237,39 @@ impl GitDesk {
             ));
             for (index, name) in names {
                 let branch = name.clone();
-                let button = self
-                    .action(
-                        format!("branch-{remote}-{index}"),
-                        name.clone(),
-                        false,
-                        false,
-                        cx,
-                        move |app, _, cx| {
-                            app.stash_selection = None;
-                            app.branch_selection = Some((branch.clone(), remote));
-                            app.details = Details::default();
-                            cx.notify();
-                        },
-                    )
-                    .ghost()
-                    .justify_start()
-                    .w_full();
                 let active = self.branch_selection.as_ref().map_or(
                     !remote && name == &repo.branch && self.stash_selection.is_none(),
                     |(n, r)| n == name && *r == remote,
                 );
+                let (_, quiet) = row_inks(active, cx);
+                const TAG: f32 = 52.;
+                let current = !remote && name == &repo.branch;
+                let button = self.row_action(
+                    format!("branch-{remote}-{index}"),
+                    name.clone(),
+                    row_text(compact, 24. + 12. + if current { TAG + 8. } else { 0. }),
+                    active,
+                    cx,
+                    move |app, _, cx| {
+                        app.stash_selection = None;
+                        app.branch_selection = Some((branch.clone(), remote));
+                        app.details = Details::default();
+                        cx.notify();
+                    },
+                );
                 list = list.child(
-                    row()
-                        .mx_2()
-                        .px_2()
-                        .rounded(px(4.))
-                        .gap_1()
-                        .when(active, |r| r.bg(cx.theme().accent))
-                        .child(icons::navigation(
-                            Page::Branches,
-                            cx.theme().muted_foreground,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(button.custom(list_style(active, cx))),
-                        )
-                        .when(!remote && name == &repo.branch, |r| {
-                            r.child(caption("Current", cx))
+                    list_row(active, cx)
+                        .child(div().flex_1().min_w_0().child(button))
+                        .when(current, |line| {
+                            line.child(
+                                div()
+                                    .w(px(TAG))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .text_size(px(12.))
+                                    .text_color(quiet)
+                                    .child("Current"),
+                            )
                         }),
                 );
             }
@@ -2274,7 +3285,10 @@ impl GitDesk {
             ));
         }
         if self.show_branch_tools {
-            list = list.child(section(format!("Worktrees ({})", repo.worktrees.len()), cx));
+            list = list.child(section(
+                plural(repo.worktrees.len(), "worktree", "worktrees"),
+                cx,
+            ));
             for (index, path) in repo.worktrees.iter().enumerate() {
                 let folder = PathBuf::from(path);
                 let name = folder
@@ -2283,77 +3297,95 @@ impl GitDesk {
                     .to_string_lossy()
                     .into_owned();
                 list = list.child(
-                    self.action(
-                        format!("worktree-{index}"),
-                        name,
-                        false,
-                        false,
-                        cx,
-                        move |app, w, cx| app.open(folder.clone(), w, cx),
-                    )
-                    .ghost(),
+                    list_row(false, cx).child(div().flex_1().min_w_0().child(
+                        self.row_action(
+                            format!("worktree-{index}"),
+                            name,
+                            row_text(compact, 24. + 12.),
+                            false,
+                            cx,
+                            move |app, w, cx| app.open(folder.clone(), w, cx),
+                        ),
+                    )),
                 );
             }
-            list = list.child(section(format!("Stashes ({})", repo.stashes.len()), cx));
+            list = list.child(section(
+                plural(repo.stashes.len(), "stash", "stashes"),
+                cx,
+            ));
             for (index, (reference, title)) in repo.stashes.iter().enumerate() {
                 let stash = reference.clone();
                 let subject = title.clone();
+                let active = self.stash_selection.as_ref() == Some(reference);
                 list = list.child(
-                    self.action(
-                        format!("stash-{index}"),
-                        title.clone(),
-                        false,
-                        false,
-                        cx,
-                        move |app, w, cx| {
-                            let reference = stash.clone();
-                            app.stash_selection = Some(reference.clone());
-                            app.branch_selection = None;
-                            app.inspect(subject.clone(), w, cx, move |root| {
-                                git::preview(
-                                    root,
-                                    &[
-                                        "stash",
-                                        "show",
-                                        "--include-untracked",
-                                        "--patch",
-                                        &reference,
-                                    ],
-                                )
-                            });
-                        },
-                    )
-                    .ghost()
-                    .justify_start(),
+                    list_row(active, cx).child(div().flex_1().min_w_0().child(
+                        self.row_action(
+                            format!("stash-{index}"),
+                            title.clone(),
+                            row_text(compact, 24. + 12.),
+                            active,
+                            cx,
+                            move |app, w, cx| {
+                                let reference = stash.clone();
+                                app.stash_selection = Some(reference.clone());
+                                app.branch_selection = None;
+                                app.inspect(subject.clone(), w, cx, move |root| {
+                                    git::preview(
+                                        root,
+                                        &[
+                                            "stash",
+                                            "show",
+                                            "--include-untracked",
+                                            "--patch",
+                                            &reference,
+                                        ],
+                                    )
+                                });
+                            },
+                        ),
+                    )),
                 );
             }
         }
-        let sidebar = column()
-            .w(px(if compact { 260. } else { 305. }))
-            .bg(cx.theme().muted)
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(cx.theme().border)
+        let sidebar = sidebar(compact, cx)
             .child(
-                column().p_4().gap_3().child(heading("Branches")).child(
-                    Input::new(&self.filter, format!("Filter {}", self.page.label()))
-                        .h(px(38.))
-                        .prefix(icons::search(cx.theme().muted_foreground)),
-                ),
+                self.list_head(
+                    plural(repo.local.len(), "local branch", "local branches"),
+                    format!("{} remote", grouped_count(repo.remote.len())),
+                    "Filter branches",
+                    cx,
+                )
+                .border_b_1()
+                .border_color(rule(cx)),
             )
             .child(list)
             .child(
-                column()
+                row()
+                    .flex_shrink_0()
+                    .flex_wrap()
                     .p_3()
-                    .gap_1()
+                    .gap_2()
+                    .border_t_2()
+                    .border_color(rule(cx))
+                    .bg(cx.theme().muted)
                     .child(self.action(
                         "new-branch",
                         "New branch…",
-                        true,
+                        false,
                         false,
                         cx,
-                        |app, w, cx| app.open_form(Form::NewBranch, w, cx),
+                        |app, w, cx| app.open_form(Form::NewBranch(None), w, cx),
                     ))
+                    .when(self.show_branch_tools, |p| {
+                        p.child(self.action(
+                            "new-worktree",
+                            "New worktree…",
+                            false,
+                            false,
+                            cx,
+                            |app, w, cx| app.open_form(Form::NewWorktree, w, cx),
+                        ))
+                    })
                     .child(
                         self.action(
                             "branch-tools",
@@ -2374,46 +3406,50 @@ impl GitDesk {
                             },
                         )
                         .ghost(),
-                    )
-                    .when(self.show_branch_tools, |p| {
-                        p.child(self.action(
-                            "new-worktree",
-                            "New worktree…",
-                            false,
-                            false,
-                            cx,
-                            |app, w, cx| app.open_form(Form::NewWorktree, w, cx),
-                        ))
-                    }),
+                    ),
             );
-        let mut detail = column().flex_1().min_w_0();
+        let mut detail = column().flex_1().min_w_0().min_h_0().overflow_hidden();
         if let Some(reference) = &self.stash_selection {
             detail = detail.child(
-                row()
-                    .p_3()
-                    .child(heading(
+                column()
+                    .flex_shrink_0()
+                    .px_5()
+                    .pt_3()
+                    .pb_3()
+                    .gap_2()
+                    .child(title(
                         repo.stashes
                             .iter()
                             .find(|(key, _)| key == reference)
                             .map(|(_, subject)| subject)
                             .unwrap_or(reference)
                             .clone(),
+                        compact,
                     ))
-                    .child(div().flex_1())
-                    .child(self.git_button(
-                        "restore-stash",
-                        "Restore changes",
-                        words(&["stash", "apply", reference]),
-                        Some("Apply this stash to the working tree? The stash will be kept."),
-                        cx,
-                    ))
-                    .child(self.git_button(
-                        "drop-stash",
-                        "Discard stash",
-                        words(&["stash", "drop", reference]),
-                        Some("Permanently discard this stash?"),
-                        cx,
-                    )),
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                self.git_button(
+                                    "restore-stash",
+                                    "Restore changes",
+                                    words(&["stash", "apply", reference]),
+                                    Some(
+                                        "Apply this stash to the working tree? The stash will be kept.",
+                                    ),
+                                    cx,
+                                )
+                                .primary(),
+                            )
+                            .child(self.git_button(
+                                "drop-stash",
+                                "Discard stash",
+                                words(&["stash", "drop", reference]),
+                                Some("Permanently discard this stash?"),
+                                cx,
+                            )),
+                    ),
             );
         } else {
             let (name, remote) = self
@@ -2421,7 +3457,8 @@ impl GitDesk {
                 .clone()
                 .unwrap_or((repo.branch.clone(), false));
             let current = !remote && name == repo.branch;
-            let mut controls = row().flex_wrap().px_5().pb_3();
+            let mut lead = row().flex_wrap().gap_2();
+            let mut combine = None;
             if !current {
                 let branch = name.clone();
                 let switch = if remote {
@@ -2429,7 +3466,7 @@ impl GitDesk {
                 } else {
                     words(&["switch", "--", &name])
                 };
-                controls = controls
+                lead = lead
                     .child(
                         self.git_button("switch", "Switch to this branch", switch, None, cx)
                             .primary(),
@@ -2450,25 +3487,76 @@ impl GitDesk {
                                 )
                             });
                         },
-                    ))
-                    .child(self.git_button(
-                        "merge",
-                        "Merge into current",
-                        words(&["merge", "--no-edit", "--", &name]),
-                        Some("Merge the selected branch into the current branch?"),
-                        cx,
-                    ))
-                    .child(self.git_button(
-                        "rebase",
-                        "Rebase current onto this",
-                        words(&["rebase", "--", &name]),
-                        Some("Rebase the current branch onto the selected branch?"),
-                        cx,
                     ));
+                combine = Some(
+                    row()
+                        .child(self.git_button(
+                            "merge",
+                            "Merge into current",
+                            words(&["merge", "--no-edit", "--", &name]),
+                            Some("Merge the selected branch into the current branch?"),
+                            cx,
+                        ))
+                        .child(self.git_button(
+                            "rebase",
+                            "Rebase current onto this",
+                            words(&["rebase", "--", &name]),
+                            Some("Rebase the current branch onto the selected branch?"),
+                            cx,
+                        ))
+                        .child(self.git_button(
+                            "squash",
+                            "Squash and merge",
+                            words(&["merge", "--squash", "--", &name]),
+                            Some(
+                                "Stage every change from the selected branch on the current branch? Commit them from Changes as one commit.",
+                            ),
+                            cx,
+                        )),
+                );
+            }
+            let viewed = name.clone();
+            lead = lead.child(self.action(
+                "branch-github",
+                "View on GitHub",
+                false,
+                repo.origin.is_none(),
+                cx,
+                move |app, _, cx| {
+                    // The page is on the origin repository, so its remote name is dropped.
+                    let branch = viewed.strip_prefix("origin/").unwrap_or(&viewed);
+                    app.view_on_github(&format!("/tree/{}", github::encoded(branch)), cx);
+                },
+            ));
+            let mut manage = None;
+            if remote {
+                let deleted = name.clone();
+                manage = Some(row().child(self.action(
+                    "delete-remote-branch",
+                    "Delete remote branch",
+                    false,
+                    false,
+                    cx,
+                    move |app, w, cx| {
+                        let name = deleted.clone();
+                        app.ask(
+                            &format!("Delete {name} on the remote?"),
+                            "The branch is removed for everyone who uses this remote. Local branches are kept.",
+                            "Delete",
+                            w,
+                            cx,
+                            move |app, w, cx| {
+                                app.mutate("Deleting remote branch…", w, cx, move |root| {
+                                    git::delete_remote_branch(root, &name)
+                                })
+                            },
+                        );
+                    },
+                )));
             }
             if !remote && repo.local.contains(&name) {
                 let selected = name.clone();
-                controls = controls.child(self.action(
+                let mut buttons = row().child(self.action(
                     "rename",
                     "Rename",
                     false,
@@ -2477,21 +3565,35 @@ impl GitDesk {
                     move |app, w, cx| app.open_form(Form::RenameBranch(selected.clone()), w, cx),
                 ));
                 if name != repo.branch {
-                    controls = controls.child(self.git_button(
-                        "delete-branch",
-                        "Delete merged branch",
-                        words(&["branch", "-d", "--", &name]),
-                        Some("Delete this local branch if it is fully merged?"),
-                        cx,
-                    ));
+                    buttons = buttons
+                        .child(self.git_button(
+                            "delete-branch",
+                            "Delete merged branch",
+                            words(&["branch", "-d", "--", &name]),
+                            Some("Delete this local branch if it is fully merged?"),
+                            cx,
+                        ))
+                        .child(self.git_button(
+                            "force-delete-branch",
+                            "Delete unmerged branch",
+                            words(&["branch", "-D", "--", &name]),
+                            Some(
+                                "Delete this local branch even if its commits are not merged? Commits that exist only on it will be lost.",
+                            ),
+                            cx,
+                        ));
                 }
+                manage = Some(buttons);
             }
             detail = detail
                 .child(
                     column()
-                        .p_5()
+                        .flex_shrink_0()
+                        .px_5()
+                        .pt_3()
+                        .pb_3()
                         .gap_2()
-                        .child(heading(name.clone()))
+                        .child(title(name.clone(), compact))
                         .child(caption(
                             if !current {
                                 if remote {
@@ -2521,20 +3623,30 @@ impl GitDesk {
                                 )
                             },
                             cx,
-                        )),
+                        ))
+                        .child(lead.pt_1()),
                 )
-                .child(controls);
+                .children(combine.map(|buttons| action_group("Combine", buttons, cx)))
+                .children(manage.map(|buttons| action_group("Manage", buttons, cx)));
         }
         if self.stash_selection.is_some() || !self.details.title.is_empty() {
             detail = detail
-                .child(section(
-                    if self.stash_selection.is_some() {
-                        "Stashed changes"
-                    } else {
-                        "Commit comparison"
-                    },
-                    cx,
-                ))
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .h(px(38.))
+                        .px_5()
+                        .bg(cx.theme().muted)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(readable(
+                            "branch-patch-heading",
+                            if self.stash_selection.is_some() {
+                                "Stashed changes"
+                            } else {
+                                "Commit comparison"
+                            },
+                        )),
+                )
                 .child(self.patch_view("branch-patch", false, false, cx));
         } else if self
             .branch_selection
@@ -2542,22 +3654,51 @@ impl GitDesk {
             .is_none_or(|(name, _)| *name == repo.branch)
         {
             if let Some(commit) = repo.commits.first() {
+                let local = repo.unpushed.contains(&commit.id);
                 detail = detail.child(
                     column()
-                        .mx_5()
-                        .mt_3()
-                        .pt_4()
+                        .px_5()
+                        .py_3()
                         .gap_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
+                        .border_t_2()
+                        .border_color(rule(cx))
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Latest commit"),
+                                .text_size(px(13.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(readable("latest-commit-heading", "Latest commit")),
                         )
-                        .child(div().child(commit.subject.clone()))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(stop(10., !local, cx.theme().foreground))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(12.))
+                                        .child(readable(
+                                            "latest-commit-short",
+                                            commit.short.clone(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .one_line()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(readable(
+                                            "latest-commit-subject",
+                                            commit.subject.clone(),
+                                        )),
+                                ),
+                        )
                         .child(caption(
-                            format!("{}  ·  {}", commit.author, commit.date),
+                            if local {
+                                format!("{} · {} · not pushed", commit.author, commit.date)
+                            } else {
+                                format!("{} · {}", commit.author, commit.date)
+                            },
                             cx,
                         ))
                         .child(row().child(self.action(
@@ -2575,17 +3716,18 @@ impl GitDesk {
     }
 
     fn pulls(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
+        let state = self.pull_requests.as_ref();
+        let requests = state.and_then(|result| result.as_ref().ok());
+        let listing = requests.is_some_and(|requests| !requests.is_empty());
+        // With a list on screen the next step is checking out a branch; without one it is
+        // opening a pull request.
         let create = self.action(
             "new-pr",
             "New pull request…",
-            true,
+            !listing,
             false,
             cx,
-            |app, w, cx| {
-                app.external("Opening GitHub…", w, cx, |root| {
-                    git::run("gh", root, &["pr", "create", "--web"])
-                });
-            },
+            |app, _, cx| app.create_pull_request(cx),
         );
         let issue = self
             .action(
@@ -2594,11 +3736,7 @@ impl GitDesk {
                 false,
                 false,
                 cx,
-                |app, w, cx| {
-                    app.external("Opening GitHub…", w, cx, |root| {
-                        git::run("gh", root, &["issue", "create", "--web"])
-                    });
-                },
+                |app, _, cx| app.view_on_github("/issues/new", cx),
             )
             .ghost();
         let reload = self.action(
@@ -2609,23 +3747,17 @@ impl GitDesk {
             cx,
             |app, w, cx| app.load_pulls(w, cx),
         );
-        let state = self.pull_requests.as_ref();
-        let requests = state.and_then(|result| result.as_ref().ok());
-        if requests.is_none_or(Vec::is_empty) {
+        if !listing {
             let has_remote = repo.origin.is_some() || !repo.remote.is_empty();
-            let mut content = column()
-                .w_full()
-                .max_w(px(690.))
-                .p_6()
-                .gap_3()
-                .child(heading("Pull requests"));
+            let mut content = column().w_full().max_w(px(690.)).p_6().gap_3();
             if !has_remote {
                 content = content
+                    .child(title("No GitHub remote", compact))
                     .child(caption(
                         "Connect this repository to GitHub to review pull requests.",
                         cx,
                     ))
-                    .child(div().child(self.action(
+                    .child(row().child(self.action(
                         "pr-remote",
                         "Set remote URL…",
                         true,
@@ -2634,17 +3766,19 @@ impl GitDesk {
                         |app, w, cx| app.open_form(Form::Remote, w, cx),
                     )));
             } else if self.pull_task.is_some() {
-                content = content.child(caption("Looking for open pull requests…", cx));
+                content = content
+                    .child(title("Loading pull requests", compact))
+                    .child(caption("Looking for open pull requests…", cx));
             } else if let Some(Err(reason)) = state {
                 content = content
+                    .child(title("Couldn’t load pull requests", compact))
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Couldn’t load pull requests"),
+                            .text_color(cx.theme().danger)
+                            .child(readable("pr-error", reason.clone())),
                     )
-                    .child(caption(reason.clone(), cx))
                     .child(
-                        row().child(reload).child(
+                        row().gap_2().child(reload).child(
                             self.action(
                                 "pr-account",
                                 "Account settings",
@@ -2661,11 +3795,7 @@ impl GitDesk {
                     );
             } else if requests.is_some() {
                 content = content
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No open pull requests"),
-                    )
+                    .child(title("No open pull requests", compact))
                     .child(caption(
                         "Open one to ask someone to review changes from a branch.",
                         cx,
@@ -2673,23 +3803,25 @@ impl GitDesk {
                     .child(
                         row()
                             .flex_wrap()
+                            .gap_2()
                             .child(create)
                             .child(issue)
                             .child(reload.ghost()),
                     );
             } else {
                 content = content
+                    .child(title("Pull requests not loaded", compact))
                     .child(caption(
                         "Load open pull requests to review a branch and its checks.",
                         cx,
                     ))
-                    .child(div().child(reload));
+                    .child(row().child(reload));
             }
-            return column().size_full().items_center().pt_6().child(content);
+            return column().size_full().child(content);
         }
         let requests = requests.expect("nonempty pull request list");
         let query = self.filter.read(cx).value().to_lowercase();
-        let mut list = scroller("pr-list").pr_3();
+        let mut list = scroller("pr-list");
         let mut visible = 0;
         for pr in requests.iter().filter(|pr| {
             [&pr.number, &pr.title, &pr.head, &pr.base]
@@ -2702,54 +3834,77 @@ impl GitDesk {
                 .pr_selection
                 .as_ref()
                 .is_some_and(|p| p.number == pr.number);
+            let (_, quiet) = row_inks(selected, cx);
             list = list.child(
-                Button::new(format!("pr-{}", pr.number))
-                    .named(format!("#{} {}", pr.number, pr.title))
-                    .ghost()
-                    .w_full()
-                    .h_auto()
-                    .py_2()
-                    .px_2()
-                    .disabled(self.busy)
-                    .justify_start()
-                    .when(selected, |b| b.bg(cx.theme().accent))
+                div()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        row()
-                            .items_start()
-                            .child(icons::navigation(Page::PullRequests, cx.theme().foreground))
+                        Button::new(format!("pr-{}", pr.number))
+                            .named(format!("#{} {}", pr.number, pr.title))
+                            .selection(selected)
+                            .custom(list_style(selected, cx))
+                            .w_full()
+                            .h(px(52.))
+                            .px_3()
+                            .rounded(px(0.))
+                            .disabled(self.busy)
+                            .justify_start()
                             .child(
-                                column()
-                                    .min_w_0()
-                                    .gap_1()
+                                row()
+                                    .w(px(row_text(compact, 24.)))
+                                    .gap_3()
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(format!("#{}  {}", pr.number, pr.title)),
+                                            .w(px(48.))
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(12.))
+                                            .text_color(quiet)
+                                            .child(format!("#{}", pr.number)),
                                     )
-                                    .child(caption(format!("{} → {}", pr.head, pr.base), cx)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.pr_selection = Some(selection.clone());
-                        app.details = Details::default();
-                        app.inspect_pr_checks(selection.number.clone(), window, cx);
-                        cx.notify();
-                    })),
+                                    .child(
+                                        column()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .one_line()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(pr.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .one_line()
+                                                    .text_size(px(12.))
+                                                    .text_color(quiet)
+                                                    .child(format!("{} into {}", pr.head, pr.base)),
+                                            ),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.pr_selection = Some(selection.clone());
+                                app.details = Details::default();
+                                app.inspect_pr_checks(&selection, window, cx);
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         if visible == 0 {
             list = list.child(section("No matching pull requests", cx));
         }
-        let mut detail = column().flex_1().min_w_0();
+        let mut detail = column().flex_1().min_w_0().min_h_0().overflow_hidden();
         if let Some(pr) = &self.pr_selection {
-            let checkout = pr.number.clone();
+            let checkout = pr.clone();
             let browser = pr.number.clone();
-            let inspect = pr.number.clone();
-            let mut checks = column().min_w_0();
+            let inspect = pr.clone();
+            let mut checks = scroller("pr-checks-list");
+            let (mut passed, mut failed, mut waiting) = (0, 0, 0);
             if self.details.title == "Checks" {
                 if self.details.text.trim().is_empty() {
-                    checks = checks.child(caption("No checks reported for this pull request.", cx));
+                    checks = checks.child(section("No checks reported for this pull request.", cx));
                 }
                 for (ix, line) in self.details.text.lines().enumerate() {
                     let fields: Vec<_> = line.split('\t').collect();
@@ -2758,38 +3913,55 @@ impl GitDesk {
                     }
                     let state = fields[1];
                     let tone = match fields[2] {
-                        "pass" => cx.theme().success,
-                        "fail" | "cancel" => cx.theme().danger,
-                        _ => cx.theme().muted_foreground,
+                        "pass" => {
+                            passed += 1;
+                            cx.theme().success
+                        }
+                        "fail" | "cancel" => {
+                            failed += 1;
+                            cx.theme().danger
+                        }
+                        _ => {
+                            waiting += 1;
+                            cx.theme().muted_foreground
+                        }
                     };
                     let mut item = row()
-                        .min_h(px(42.))
-                        .border_t_1()
+                        .min_h(px(ROW))
+                        .flex_shrink_0()
+                        .px_5()
+                        .gap_3()
+                        .border_b_1()
                         .border_color(cx.theme().border)
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(fields[0].to_owned()),
-                        )
-                        .child(
-                            div()
-                                .rounded(px(5.))
-                                .px_2()
-                                .py_1()
-                                .bg(tone.opacity(0.10))
+                                .w(px(96.))
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tone)
                                 .child(
                                     match state {
                                         "SUCCESS" => "Passed",
-                                        "FAILURE" => "Failed",
+                                        "FAILURE" | "ERROR" => "Failed",
+                                        "TIMED_OUT" => "Timed out",
+                                        "STARTUP_FAILURE" => "Did not start",
+                                        "ACTION_REQUIRED" => "Needs action",
+                                        "CANCELLED" => "Cancelled",
+                                        "SKIPPED" => "Skipped",
+                                        "NEUTRAL" => "Neutral",
                                         "IN_PROGRESS" => "In progress",
-                                        "QUEUED" => "Queued",
+                                        "QUEUED" | "PENDING" => "Queued",
                                         other => other,
                                     }
                                     .to_owned(),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .one_line()
+                                .child(fields[0].to_owned()),
                         );
                     if fields[2] == "fail"
                         && let Some(run) = fields[3]
@@ -2798,143 +3970,190 @@ impl GitDesk {
                             .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
                     {
                         let run = run.to_owned();
-                        item = item.child(self.action(
-                            format!("rerun-{ix}"),
-                            "Re-run failed jobs",
-                            false,
-                            false,
-                            cx,
-                            move |app, w, cx| {
-                                let run = run.clone();
-                                app.external("Requesting workflow re-run…", w, cx, move |root| {
-                                    git::run("gh", root, &["run", "rerun", &run, "--failed"]).map(
-                                        |_| {
-                                            "Re-run requested. Refresh checks to see progress."
-                                                .into()
+                        item = item.child(
+                            self.action(
+                                format!("rerun-{ix}"),
+                                "Re-run failed jobs",
+                                false,
+                                false,
+                                cx,
+                                move |app, w, cx| {
+                                    let (Some(session), Some(slug)) =
+                                        (app.session(), app.github_slug())
+                                    else {
+                                        app.report(github::SIGNED_OUT, true, cx);
+                                        return;
+                                    };
+                                    let run = run.clone();
+                                    app.external(
+                                        "Requesting workflow re-run…",
+                                        w,
+                                        cx,
+                                        move |_| {
+                                            github::rerun_failed(&session, &slug, &run).map(|()| {
+                                                "Re-run requested. Refresh checks to see progress."
+                                                    .into()
+                                            })
                                         },
-                                    )
-                                });
-                            },
-                        ));
+                                    );
+                                },
+                            )
+                            .small()
+                            .h(px(26.)),
+                        );
                     }
                     checks = checks.child(item);
                 }
             }
-            detail = detail.child(
-                scroller("pr-detail")
-                    .p_4()
-                    .gap_4()
-                    .child(heading(format!("#{}  {}", pr.number, pr.title)))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .rounded(px(6.))
-                                    .px_2()
-                                    .py_1()
-                                    .bg(cx.theme().accent)
-                                    .child("Open"),
-                            )
-                            .child(caption(format!("Merge {} into {}", pr.head, pr.base), cx)),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(self.action(
-                                "pr-checkout",
-                                "Checkout branch",
-                                true,
-                                false,
-                                cx,
-                                move |app, w, cx| {
-                                    let number = checkout.clone();
-                                    app.mutate("Checking out pull request…", w, cx, move |root| {
-                                        git::run("gh", root, &["pr", "checkout", &number])
-                                    });
-                                },
-                            ))
-                            .child(self.action(
-                                "pr-browser",
-                                "Open on GitHub",
-                                false,
-                                false,
-                                cx,
-                                move |app, w, cx| {
-                                    let number = browser.clone();
-                                    app.external("Opening pull request…", w, cx, move |root| {
-                                        git::run("gh", root, &["pr", "view", "--web", &number])
-                                    });
-                                },
-                            )),
-                    )
-                    .child(
-                        row()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(19.))
-                                    .child("Checks"),
-                            )
-                            .child(self.action(
+            let mut tallies = Vec::new();
+            for (count, word) in [(passed, "passed"), (failed, "failed"), (waiting, "other")] {
+                if count > 0 {
+                    tallies.push(format!("{count} {word}"));
+                }
+            }
+            detail = detail
+                .child(
+                    column()
+                        .flex_shrink_0()
+                        .px_5()
+                        .pt_3()
+                        .pb_3()
+                        .gap_2()
+                        .child(title(format!("#{}  {}", pr.number, pr.title), compact))
+                        .child(caption(
+                            format!("Open · Merge {} into {}", pr.head, pr.base),
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .pt_1()
+                                .child(self.action(
+                                    "pr-checkout",
+                                    "Checkout branch",
+                                    true,
+                                    false,
+                                    cx,
+                                    move |app, w, cx| {
+                                        let pr = checkout.clone();
+                                        app.mutate(
+                                            "Checking out pull request…",
+                                            w,
+                                            cx,
+                                            move |root| {
+                                                git::checkout_pull_request(
+                                                    root,
+                                                    &pr.number,
+                                                    &pr.head,
+                                                    pr.same_repository,
+                                                )
+                                            },
+                                        );
+                                    },
+                                ))
+                                .child(self.action(
+                                    "pr-browser",
+                                    "Open on GitHub",
+                                    false,
+                                    false,
+                                    cx,
+                                    move |app, _, cx| {
+                                        app.view_on_github(&format!("/pull/{browser}"), cx)
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .h(px(38.))
+                        .px_5()
+                        .gap_3()
+                        .bg(cx.theme().muted)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(readable("pr-checks-heading", "Checks")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .one_line()
+                                .text_size(px(13.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(readable("pr-checks-summary", tallies.join(" · "))),
+                        )
+                        .child(
+                            self.action(
                                 "pr-checks",
                                 "Refresh checks",
                                 false,
                                 false,
                                 cx,
-                                move |app, w, cx| app.inspect_pr_checks(inspect.clone(), w, cx),
-                            )),
-                    )
-                    .child(checks),
-            );
+                                move |app, w, cx| app.inspect_pr_checks(&inspect, w, cx),
+                            )
+                            .small()
+                            .h(px(26.)),
+                        ),
+                )
+                .child(checks);
         } else {
             detail = detail.child(empty(
-                "Pull request details",
+                "No pull request selected",
                 "Select a pull request to check out its branch or review checks.",
                 cx,
             ));
         }
-        let sidebar = column()
-            .w(px(if compact { 260. } else { 305. }))
-            .flex_shrink_0()
-            .bg(cx.theme().muted)
-            .border_r_1()
-            .border_color(cx.theme().border)
+        let sidebar = sidebar(compact, cx)
             .child(
-                column()
-                    .p_4()
-                    .gap_3()
-                    .child(heading("Pull requests"))
-                    .child(
-                        Input::new(&self.filter, "Filter pull requests")
-                            .prefix(icons::search(cx.theme().muted_foreground)),
+                self.list_head(
+                    plural(
+                        requests.len(),
+                        "open pull request",
+                        "open pull requests",
                     ),
+                    if self.pull_task.is_some() {
+                        "Refreshing…".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    "Filter pull requests",
+                    cx,
+                )
+                .border_b_1()
+                .border_color(rule(cx)),
             )
             .child(list)
             .child(
-                column()
+                row()
+                    .flex_shrink_0()
+                    .flex_wrap()
                     .p_3()
-                    .gap_1()
+                    .gap_2()
+                    .border_t_2()
+                    .border_color(rule(cx))
+                    .bg(cx.theme().muted)
                     .child(create)
-                    .child(row().flex_wrap().child(issue).child(reload.ghost().small())),
+                    .child(issue)
+                    .child(reload.ghost()),
             );
         div().flex().flex_1().min_h_0().child(sidebar).child(detail)
     }
 
     pub(super) fn inspect_pr_checks(
         &mut self,
-        number: String,
+        pr: &github::PullRequest,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.inspect("Checks".into(),window,cx,move |root| {
-            // pr view succeeds for failed or pending checks, unlike gh pr checks.
-            git::run("gh",root,&["pr","view",&number,"--json","statusCheckRollup","--jq",
-                r#".statusCheckRollup[] | (.conclusion // "" | if . == "" then null else . end) as $end | ($end // .state // .status // "UNKNOWN") as $s | [.name // .context // "Check", $s, (if $s == "SUCCESS" then "pass" elif $s == "FAILURE" or $s == "TIMED_OUT" then "fail" elif $s == "CANCELLED" then "cancel" else "pending" end), (.detailsUrl // .targetUrl // "")] | @tsv"#])
+        let (Some(session), Some(slug)) = (self.session(), self.github_slug()) else {
+            return;
+        };
+        let sha = pr.sha.clone();
+        self.inspect("Checks".into(), window, cx, move |_| {
+            github::checks(&session, &slug, &sha)
         });
     }
 
@@ -2945,8 +4164,13 @@ impl GitDesk {
         if self.pull_task.is_some() {
             return;
         }
+        let (session, slug) = (self.session(), self.github_slug());
         let work = cx.background_executor().spawn(async move {
-            let requests = git::pull_requests(&root);
+            let requests = match (session, slug) {
+                (None, _) => Err("Sign in to GitHub to see this repository's pull requests.".into()),
+                (_, None) => Err("The origin remote of this repository is not on github.com.".into()),
+                (Some(session), Some(slug)) => github::pull_requests(&session, &slug),
+            };
             (root, requests)
         });
         self.pull_task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -2967,9 +4191,9 @@ impl GitDesk {
                 if app.page == Page::PullRequests {
                     app.details = Details::default();
                     if !app.busy
-                        && let Some(pr) = &app.pr_selection
+                        && let Some(pr) = app.pr_selection.clone()
                     {
-                        app.inspect_pr_checks(pr.number.clone(), window, cx);
+                        app.inspect_pr_checks(&pr, window, cx);
                     }
                 }
                 cx.notify();
@@ -3007,135 +4231,495 @@ impl GitDesk {
         }
     }
 
-    fn settings(&self, cx: &mut Context<Self>) -> Div {
+    fn settings(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
         let tabs = [
-            (SettingsTab::Accounts, "Accounts", icons::Glyph::Account),
-            (SettingsTab::Git, "Git", icons::Glyph::Settings),
-            (
-                SettingsTab::Integrations,
-                "Integrations",
-                icons::Glyph::Terminal,
-            ),
-            (SettingsTab::Appearance, "Appearance", icons::Glyph::Monitor),
+            (SettingsTab::Accounts, "Accounts"),
+            (SettingsTab::Git, "Git"),
+            (SettingsTab::Integrations, "Integrations"),
+            (SettingsTab::Appearance, "Appearance"),
+            (SettingsTab::Updates, "Updates"),
         ];
         let rail = column()
-            .w(px(178.))
+            .w(px(if narrow { 150. } else { 200. }))
             .flex_shrink_0()
-            .p_2()
-            .gap_1()
-            .bg(cx.theme().muted)
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(section("Settings", cx))
-            .children(tabs.into_iter().map(|(tab, label, icon)| {
+            .border_r_2()
+            .border_color(rule(cx))
+            .children(tabs.into_iter().map(|(tab, label)| {
                 let selected = self.settings_tab == tab;
-                Button::new(format!("settings-{label}"))
-                    .named(label)
-                    .selection(selected)
-                    .ghost()
-                    .disabled(self.busy)
-                    .w_full()
-                    .h(px(44.))
-                    .justify_start()
-                    .when(selected, |b| b.bg(cx.theme().accent))
-                    .child(
-                        row()
-                            .gap_3()
-                            .child(icons::glyph(icon, cx.theme().foreground))
-                            .child(label),
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.settings_tab = tab;
-                        if tab == SettingsTab::Accounts {
-                            app.refresh_accounts(cx);
-                        }
-                        cx.notify();
-                    }))
+                list_row(selected, cx).pr_0().child(
+                    Button::new(format!("settings-{label}"))
+                        .named(label)
+                        .selection(selected)
+                        .custom(clear_style(selected, cx))
+                        .disabled(self.busy)
+                        .w_full()
+                        .h(px(ROW))
+                        .px_3()
+                        .rounded(px(0.))
+                        .justify_start()
+                        .label(label)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.settings_tab = tab;
+                            if tab == SettingsTab::Accounts {
+                                app.refresh_accounts(cx);
+                            }
+                            cx.notify();
+                        })),
+                )
             }));
-        let settings_border = cx.theme().border;
-        let settings_group = || {
-            column()
-                .w_full()
-                .max_w(px(720.))
-                .gap_3()
-                .p_4()
-                .border_t_1()
-                .border_color(settings_border)
-        };
-        let panel = match self.settings_tab {
-            SettingsTab::Appearance => {
-                let choices = [Appearance::Light, Appearance::Dark, Appearance::System].into_iter().map(|theme| {
-                    self.action(theme.label(), theme.label(), self.appearance == theme, false, cx,
-                        move |app, w, cx| app.set_appearance(theme, w, cx))
-                }).collect::<Vec<_>>();
-                column().gap_4().child(heading("Appearance")).child(settings_group().child(div().font_weight(FontWeight::SEMIBOLD).child("Color theme"))
-                    .child(row().flex_wrap().children(choices)).child(caption("System Default follows your operating system appearance.", cx)))
-            }
-            SettingsTab::Accounts => {
-                let mut github = settings_group().child(row()
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(20.)).child("GitHub.com"))
-                    .child(self.action("auth-refresh","Refresh",false,self.accounts.is_none(),cx,|app,_,cx|app.refresh_accounts(cx))));
-                let mut author = settings_group().child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(20.)).child("Git author"));
-                if let Some(accounts) = &self.accounts {
-                    github = match &accounts.profile {
-                        Ok((login,name)) => {
-                            let url = format!("https://github.com/{login}");
-                            let initial = name.chars().next().or_else(||login.chars().next()).unwrap_or('?').to_uppercase().to_string();
-                            let mut identity = column().min_w_0().flex_1();
-                            if !name.is_empty() { identity = identity.child(div().font_weight(FontWeight::SEMIBOLD).child(readable("account-name", name.clone()))); }
-                            identity = identity.child(div().font_weight(FontWeight::SEMIBOLD).child(readable("account-login",format!("@{login}"))))
-                                .child(caption("Signed in through GitHub CLI",cx));
-                            github.child(row().gap_3().flex_wrap()
-                                .child(div().flex().items_center().justify_center().size(px(42.)).rounded_full().bg(cx.theme().accent).font_weight(FontWeight::BOLD).child(initial))
-                                .child(identity)
-                                .child(self.action("view-profile","View profile",false,false,cx,move |_,_,cx|cx.open_url(&url))))
-                        }
-                        Err(reason) => github.child(caption(reason.clone(),cx)),
-                    };
-                    if !accounts.saved_logins.is_empty() {
-                        github = github.child(caption(format!("Saved in Git Credential Manager: {}",accounts.saved_logins.join(", ")),cx));
-                    }
-                    author = author.child(caption(if self.repo.is_some() {"Commit identity for this repository"} else {"Default commit identity"},cx));
-                    for (label,value) in [("Name",&accounts.author_name),("Email",&accounts.author_email)] {
-                        author = author.child(row()
-                            .child(div().w(px(60.)).child(caption(label,cx)))
-                            .child(div().flex_1().min_w_0().child(readable(format!("author-{label}"),if value.is_empty() {"Unconfigured".to_owned()} else {value.clone()}))));
-                    }
-                } else {
-                    github = github.child(caption("Checking your account…",cx));
-                }
-                column().gap_4().child(heading("Accounts")).child(github)
-                    .child(author.child(self.action("account-author","Set author identity",false,self.repo.is_none(),cx,|app,w,cx|app.open_form(Form::Identity,w,cx)).justify_start()))
-                    .child(settings_group().child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("GitHub Enterprise"))
-                        .child(caption("Browse repositories on an Enterprise host signed in through GitHub CLI.",cx))
-                        .child(self.action("enterprise-repos","Browse repositories",false,false,cx,|app,w,cx| {
-                            app.navigate(Page::Repositories,w,cx); app.open_form(Form::Clone,w,cx);app.change_clone_source(CloneSource::Enterprise,w,cx);
-                        }).justify_start()))
-            }
-            SettingsTab::Git => column().gap_4().child(heading("Git")).child(settings_group().child(div().font_weight(FontWeight::SEMIBOLD).child("Repository configuration"))
-                .child(caption("Set the author and remote for the current repository.", cx))
-                .child(row().child(self.action("identity", "Set author identity", false, self.repo.is_none(), cx, |app, w, cx| app.open_form(Form::Identity, w, cx)))
-                    .child(self.action("settings-origin", "Change origin URL", false, self.repo.is_none(), cx, |app, w, cx| app.open_form(Form::Remote, w, cx))))),
-            SettingsTab::Integrations => column().gap_4().child(heading("Integrations"))
-                .child(settings_group().child(row().child(column().min_w_0().flex_1()
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("External editor"))
-                    .child(caption(self.editor.as_ref().and_then(|p|p.file_name()).map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Choose the editor GitDesk opens for this repository.".into()),cx)))
-                    .child(self.action("choose-editor","Choose application",false,false,cx,|app,w,cx|app.choose_editor(w,cx))))
-                    .child(self.action("open-editor","Open repository in editor",true,self.repo.is_none() || self.editor.is_none(),cx,|app,w,cx|{
-                        if let Some(root)=app.root(){app.launch_editor(root,w,cx);}
-                    })))
-                .child(settings_group().child(row().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Git LFS"))
-                    .child(self.action("lfs-version","Check installation",false,self.repo.is_none(),cx,|app,w,cx|app.external("Checking Git LFS…",w,cx,|root|git::git(root,&["lfs","version"]))))))
-                .child(settings_group().child(row().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Repository folder"))
-                    .child(self.action("folder","Open folder",false,self.repo.is_none(),cx,|app,w,cx|app.external("Opening folder…",w,cx,open_local))))),
-        };
-        column().h_full().child(
+        let hairline = cx.theme().border;
+        // One setting: its name in a fixed column, its controls beside it.
+        let setting = |label: &'static str, content: Div| {
             div()
                 .flex()
-                .min_h_0()
-                .flex_1()
-                .child(rail)
-                .child(scroller("settings-panel").min_w_0().p_5().child(panel)),
+                .when(narrow, |line| line.flex_col().gap_2())
+                .when(!narrow, |line| line.items_start().gap_5())
+                .py_4()
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .w(px(180.))
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(readable(format!("setting-{label}"), label)),
+                )
+                .child(content.flex_1().min_w_0().gap_2())
+        };
+        let (name, settings) = match self.settings_tab {
+            SettingsTab::Updates => {
+                let (status, available) = match &self.update {
+                    update::Status::Unchecked => ("Not checked yet.".to_owned(), None),
+                    update::Status::Checking => {
+                        ("Checking GitHub for a newer release…".to_owned(), None)
+                    }
+                    update::Status::Current => ("You have the latest release.".to_owned(), None),
+                    update::Status::Available(tag) => {
+                        (format!("GitDesk {tag} is available."), Some(tag.clone()))
+                    }
+                    update::Status::Failed(reason) => (reason.clone(), None),
+                };
+                let failed = matches!(self.update, update::Status::Failed(_));
+                let checking = matches!(self.update, update::Status::Checking);
+                let mut actions = row().flex_wrap().gap_2();
+                if let Some(tag) = available {
+                    let notes = format!("{}/tag/{tag}", update::RELEASES);
+                    if cfg!(windows) {
+                        actions = actions.child(self.action(
+                            "install-update",
+                            "Download and install",
+                            true,
+                            false,
+                            cx,
+                            move |app, w, cx| app.install_update(tag.clone(), w, cx),
+                        ));
+                    }
+                    actions = actions.child(self.action(
+                        "release-notes",
+                        if cfg!(windows) {
+                            "Release notes"
+                        } else {
+                            "Open download page"
+                        },
+                        !cfg!(windows),
+                        false,
+                        cx,
+                        move |_, _, cx| cx.open_url(&notes),
+                    ));
+                }
+                (
+                    "Updates",
+                    vec![
+                        setting(
+                            "Installed version",
+                            column()
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(readable(
+                                            "update-version",
+                                            format!("GitDesk {}", update::CURRENT),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .when(failed, |line| line.text_color(cx.theme().danger))
+                                        .child(readable("update-status", status)),
+                                )
+                                .child(actions.child(self.action(
+                                    "check-updates",
+                                    "Check for updates",
+                                    false,
+                                    checking,
+                                    cx,
+                                    |app, _, cx| app.check_updates(false, cx),
+                                ))),
+                        ),
+                        setting(
+                            "Source",
+                            column().child(caption(
+                                if cfg!(windows) {
+                                    "Updates come from GitHub Releases. Each download is checked against the release checksums, and against its Sigstore signature when GitHub CLI is signed in."
+                                } else {
+                                    "Updates come from GitHub Releases. Download the package for your system from the release page."
+                                },
+                                cx,
+                            )),
+                        ),
+                    ],
+                )
+            }
+            SettingsTab::Appearance => {
+                let choices = [Appearance::Light, Appearance::Dark, Appearance::System]
+                    .into_iter()
+                    .map(|theme| {
+                        let on = self.appearance == theme;
+                        self.action(
+                            theme.label(),
+                            theme.label(),
+                            false,
+                            false,
+                            cx,
+                            move |app, w, cx| app.set_appearance(theme, w, cx),
+                        )
+                        .custom(list_style(on, cx))
+                        .selection(on)
+                        .rounded(px(0.))
+                        .h(px(32.))
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    "Appearance",
+                    vec![setting(
+                        "Color theme",
+                        column()
+                            .child(row().child(segmented(cx).children(choices)))
+                            .child(caption(
+                                "System Default follows your operating system appearance.",
+                                cx,
+                            )),
+                    )],
+                )
+            }
+            SettingsTab::Accounts => {
+                let mut github = column();
+                let mut author = column();
+                if let Some(accounts) = &self.accounts {
+                    github = match &accounts.profile {
+                        Ok((login, name)) => {
+                            let url = format!("https://github.com/{login}");
+                            let mut identity = column().min_w_0().flex_1();
+                            if !name.is_empty() {
+                                identity = identity.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(readable("account-name", name.clone())),
+                                );
+                            }
+                            identity = identity
+                                .child(readable("account-login", format!("@{login}")))
+                                .child(caption(
+                                    match self.session().map(|session| session.source) {
+                                        Some(github::Source::Cli) => {
+                                            "Signed in through GitHub CLI. Sign out there with gh auth logout."
+                                        }
+                                        _ => "Signed in through Git's credential manager",
+                                    },
+                                    cx,
+                                ));
+                            github.child(
+                                row()
+                                    .items_start()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .child(identity)
+                                    .child(self.action(
+                                        "view-profile",
+                                        "View profile",
+                                        false,
+                                        false,
+                                        cx,
+                                        move |_, _, cx| cx.open_url(&url),
+                                    )),
+                            )
+                        }
+                        Err(reason) => github.child(readable("account-error", reason.clone())),
+                    };
+                    if !accounts.saved_logins.is_empty() {
+                        github = github.child(caption(
+                            format!(
+                                "Saved in Git Credential Manager: {}",
+                                accounts.saved_logins.join(", ")
+                            ),
+                            cx,
+                        ));
+                    }
+                    author = author.child(caption(
+                        if self.repo.is_some() {
+                            "Commit identity for this repository"
+                        } else {
+                            "Default commit identity"
+                        },
+                        cx,
+                    ));
+                    for (label, value) in [
+                        ("Name", &accounts.author_name),
+                        ("Email", &accounts.author_email),
+                    ] {
+                        author = author.child(
+                            row()
+                                .gap_3()
+                                .child(div().w(px(60.)).flex_shrink_0().child(caption(label, cx)))
+                                .child(div().flex_1().min_w_0().child(readable(
+                                    format!("author-{label}"),
+                                    if value.is_empty() {
+                                        "Unconfigured".to_owned()
+                                    } else {
+                                        value.clone()
+                                    },
+                                ))),
+                        );
+                    }
+                } else {
+                    github = github.child(caption("Checking your account…", cx));
+                }
+                (
+                    "Accounts",
+                    vec![
+                        setting(
+                            "GitHub.com",
+                            github.child({
+                                let mut actions = row().flex_wrap().gap_2();
+                                match self.session().map(|session| session.source) {
+                                    None => {
+                                        actions = actions
+                                            .child(self.action(
+                                                "account-sign-in",
+                                                "Sign in with your browser",
+                                                true,
+                                                matches!(self.account, Account::Checking),
+                                                cx,
+                                                |app, w, cx| app.sign_in(w, cx),
+                                            ))
+                                            .child(self.action(
+                                                "account-token",
+                                                "Use a token…",
+                                                false,
+                                                false,
+                                                cx,
+                                                |app, w, cx| app.open_form(Form::Token, w, cx),
+                                            ));
+                                    }
+                                    Some(github::Source::Git) => {
+                                        let login = self
+                                            .accounts
+                                            .as_ref()
+                                            .and_then(|accounts| accounts.profile.as_ref().ok())
+                                            .map(|(login, _)| login.clone())
+                                            .unwrap_or_default();
+                                        actions = actions.child(self.action(
+                                            "account-sign-out",
+                                            "Sign out",
+                                            false,
+                                            false,
+                                            cx,
+                                            move |app, w, cx| {
+                                                let login = login.clone();
+                                                app.ask(
+                                                    "Sign out of GitHub?",
+                                                    "Git forgets the saved sign-in too, so fetch, pull and push will ask for it again.",
+                                                    "Sign out",
+                                                    w,
+                                                    cx,
+                                                    move |app, w, cx| app.sign_out(login, w, cx),
+                                                );
+                                            },
+                                        ));
+                                    }
+                                    Some(github::Source::Cli) => {}
+                                }
+                                actions.child(self.action(
+                                    "auth-refresh",
+                                    "Refresh",
+                                    false,
+                                    self.accounts.is_none(),
+                                    cx,
+                                    |app, _, cx| app.refresh_accounts(cx),
+                                ))
+                            }),
+                        ),
+                        setting(
+                            "Git author",
+                            author.child(row().child(self.action(
+                                "account-author",
+                                "Set author identity",
+                                false,
+                                self.repo.is_none(),
+                                cx,
+                                |app, w, cx| app.open_form(Form::Identity, w, cx),
+                            ))),
+                        ),
+                        setting(
+                            "GitHub Enterprise",
+                            column()
+                                .child(caption(
+                                    "Browse repositories on an Enterprise host signed in through GitHub CLI.",
+                                    cx,
+                                ))
+                                .child(row().child(self.action(
+                                    "enterprise-repos",
+                                    "Browse repositories",
+                                    false,
+                                    false,
+                                    cx,
+                                    |app, w, cx| {
+                                        app.navigate(Page::Repositories, w, cx);
+                                        app.open_form(Form::Clone, w, cx);
+                                        app.change_clone_source(CloneSource::Enterprise, w, cx);
+                                    },
+                                ))),
+                        ),
+                    ],
+                )
+            }
+            SettingsTab::Git => (
+                "Git",
+                vec![setting(
+                    "This repository",
+                    column()
+                        .child(caption(
+                            "Set the author and remote for the current repository.",
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(self.action(
+                                    "identity",
+                                    "Set author identity",
+                                    false,
+                                    self.repo.is_none(),
+                                    cx,
+                                    |app, w, cx| app.open_form(Form::Identity, w, cx),
+                                ))
+                                .child(self.action(
+                                    "settings-origin",
+                                    "Change origin URL",
+                                    false,
+                                    self.repo.is_none(),
+                                    cx,
+                                    |app, w, cx| app.open_form(Form::Remote, w, cx),
+                                )),
+                        ),
+                )],
+            ),
+            SettingsTab::Integrations => {
+                // One button per detected editor that is not already the default.
+                let default = self.default_editor().map(|editor| editor.path.clone());
+                let mut choices = row().flex_wrap().gap_2().child(self.action(
+                    "choose-editor",
+                    "Choose application",
+                    false,
+                    false,
+                    cx,
+                    |app, w, cx| app.choose_editor(w, cx),
+                ));
+                for (ix, editor) in self
+                    .found
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, editor)| Some(&editor.path) != default.as_ref())
+                {
+                    let path = editor.path.clone();
+                    choices = choices.child(self.action(
+                        format!("use-editor-{ix}"),
+                        format!("Use {}", editor.name),
+                        false,
+                        false,
+                        cx,
+                        move |app, _, cx| app.set_editor(path.clone(), cx),
+                    ));
+                }
+                (
+                    "Integrations",
+                    vec![
+                        setting(
+                            "External editor",
+                            column()
+                                .child(readable(
+                                    "editor-name",
+                                    self.default_editor()
+                                        .map(|editor| editor.name.clone())
+                                        .unwrap_or_else(|| {
+                                            "No editor was found. Choose the application GitDesk opens for this repository.".into()
+                                        }),
+                                ))
+                                .child(choices)
+                                .child(caption(
+                                    "GitDesk lists the editors it finds on this computer in the file and repository menus. Open in editor and its shortcut use the one named above.",
+                                    cx,
+                                ))
+                                .child(row().child(self.action(
+                                    "open-editor",
+                                    "Open repository in editor",
+                                    false,
+                                    self.repo.is_none() || self.editors.is_empty(),
+                                    cx,
+                                    |app, w, cx| {
+                                        if let Some(root) = app.root() {
+                                            app.launch_editor(None, root, w, cx);
+                                        }
+                                    },
+                                ))),
+                        ),
+                        setting(
+                            "Git LFS",
+                            column().child(row().child(self.action(
+                                "lfs-version",
+                                "Check installation",
+                                false,
+                                self.repo.is_none(),
+                                cx,
+                                |app, w, cx| {
+                                    app.external("Checking Git LFS…", w, cx, |root| {
+                                        git::git(root, &["lfs", "version"])
+                                    })
+                                },
+                            ))),
+                        ),
+                        setting(
+                            "Repository folder",
+                            column().child(row().child(self.action(
+                                "folder",
+                                "Open folder",
+                                false,
+                                self.repo.is_none(),
+                                cx,
+                                |app, w, cx| app.external("Opening folder…", w, cx, open_local),
+                            ))),
+                        ),
+                    ],
+                )
+            }
+        };
+        div().flex().size_full().min_h_0().child(rail).child(
+            scroller("settings-panel").min_w_0().child(
+                column()
+                    .w_full()
+                    .max_w(px(820.))
+                    .px_5()
+                    .pt_3()
+                    .pb_5()
+                    .child(title(name, narrow))
+                    .child(
+                        column()
+                            .mt_3()
+                            .border_t_2()
+                            .border_color(rule(cx))
+                            .children(settings),
+                    ),
+            ),
         )
     }
 }
@@ -3146,12 +4730,16 @@ impl Render for GitDesk {
             && let Some(repo) = self.repo.as_mut()
             && repo.files.filter(self.filter.read(cx).value().as_ref())
         {
+            // A group must not keep rows the new filter hides.
+            self.selected.clear();
             self.file_scroll
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
         }
+        let welcome = self.wants_sign_in();
         let page = match (self.page, self.repo.as_ref()) {
+            _ if welcome => self.welcome(cx),
             (Page::Repositories, _) => self.repositories(cx),
-            (Page::Settings, _) => self.settings(cx),
+            (Page::Settings, _) => self.settings(window.viewport_size().width < px(990.), cx),
             (_, None) => empty(
                 "Open a repository",
                 "Use Open repository to select a Git working tree.",
@@ -3168,19 +4756,32 @@ impl Render for GitDesk {
                 self.pulls(repo, window.viewport_size().width < px(990.), cx)
             }
         };
-        let footer = row()
-            .px_3()
-            .py_1()
-            .min_h(px(26.))
-            .text_sm()
-            .bg(cx.theme().muted)
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_color(if self.error {
-                cx.theme().danger
+        // What Git last reported from a fetch, pull, push or clone that is still running.
+        let transfer = self
+            .busy
+            .then(|| git::latest(&self.progress))
+            .flatten();
+        // The status bar is always there, so the window does not jump when a message arrives.
+        let route = self.repo.as_ref().map(|repo| {
+            if repo.upstream.is_empty() {
+                "No upstream".to_owned()
+            } else if repo.ahead == 0 && repo.behind == 0 {
+                format!("{} · up to date", repo.upstream)
             } else {
-                cx.theme().muted_foreground
-            })
+                format!(
+                    "{} · {} ahead · {} behind",
+                    repo.upstream, repo.ahead, repo.behind
+                )
+            }
+        });
+        let footer = row()
+            .px_4()
+            .gap_3()
+            .min_h(px(28.))
+            .flex_shrink_0()
+            .text_size(px(13.))
+            .border_t_2()
+            .border_color(rule(cx))
             .child(
                 div()
                     .flex_1()
@@ -3189,14 +4790,40 @@ impl Render for GitDesk {
                     .id("status")
                     .overflow_y_scrollbar()
                     .h_auto()
-                    .child(readable("status-message", self.status.clone())),
+                    .text_color(if self.error {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().foreground
+                    })
+                    .child(readable(
+                        "status-message",
+                        match &transfer {
+                            Some(transfer) => format!("{} {}", self.status, transfer.text),
+                            None => self.status.to_string(),
+                        },
+                    )),
             )
-            .children(
-                self.repo
-                    .as_ref()
-                    .filter(|repo| !repo.upstream.is_empty())
-                    .map(|repo| caption(repo.upstream.clone(), cx)),
-            );
+            .children(transfer.as_ref().and_then(|t| t.percent).map(|percent| {
+                div()
+                    .flex_shrink_0()
+                    .w(px(160.))
+                    .h(px(4.))
+                    .bg(cx.theme().border)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(f32::from(percent) / 100.))
+                            .bg(cx.theme().foreground),
+                    )
+            }))
+            .children(route.map(|route| {
+                div()
+                    .flex_shrink_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(readable("status-route", route))
+            }));
         let form = (self.page != Page::Repositories)
             .then(|| self.form_view(cx))
             .flatten();
@@ -3204,7 +4831,8 @@ impl Render for GitDesk {
             .relative()
             .flex()
             .size_full()
-            .text_size(px(15.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .font_family(cx.theme().font_family.clone())
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -3213,16 +4841,13 @@ impl Render for GitDesk {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.toolbar(window.viewport_size().width < px(990.), cx))
-                    .when(self.repo.is_some(), |body| body.child(self.navigation(cx)))
+                    .child(self.toolbar(window.viewport_size().width < px(1100.), cx))
+                    .when(self.repo.is_some() && !welcome, |body| {
+                        body.child(self.navigation(cx))
+                    })
                     .children(form)
                     .child(column().flex_1().min_h_0().overflow_hidden().child(page))
-                    .when(
-                        self.busy
-                            || self.error
-                            || !matches!(self.status.as_str(), "Ready" | "Repository opened."),
-                        |body| body.child(footer),
-                    ),
+                    .child(footer),
             );
         if self.show_repo_actions {
             layout = layout
@@ -3288,11 +4913,10 @@ impl Render for GitDesk {
                         .max_h(relative(1.))
                         .overflow_y_scrollbar()
                         .h_auto()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(px(9.))
+                        .border_2()
+                        .border_color(rule(cx))
+                        .rounded(px(3.))
                         .bg(cx.theme().background)
-                        .shadow_md()
                         .child(form),
                 );
             #[cfg(windows)]
@@ -3322,10 +4946,71 @@ fn open_local(path: &Path) -> git::Result<String> {
         "xdg-open"
     };
     git::process(executable, directory)
-        .arg(path)
+        .arg(native(path))
         .spawn()
         .map_err(|error| error.to_string())?;
     Ok(String::new())
+}
+
+/// The path as the platform's own tools expect it. Git reports forward slashes on Windows.
+fn native(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('/', "\\")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Opens the containing folder with the file selected where the file manager supports it.
+fn reveal_local(path: &Path) -> git::Result<String> {
+    let directory = path.parent().unwrap_or(path);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = git::process("explorer", directory);
+        command.raw_arg(format!("/select,\"{}\"", native(path)));
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = git::process("open", directory);
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let command = {
+        let mut command = git::process("xdg-open", directory);
+        command.arg(directory);
+        command
+    };
+    let mut command = command;
+    command.spawn().map_err(|error| error.to_string())?;
+    Ok(String::new())
+}
+
+fn open_terminal(root: &Path) -> git::Result<String> {
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("wt", &["-d", "."]), ("cmd", &["/c", "start", "cmd"])]
+    } else if cfg!(target_os = "macos") {
+        &[("open", &["-a", "Terminal", "."])]
+    } else {
+        &[
+            ("x-terminal-emulator", &[]),
+            ("gnome-terminal", &[]),
+            ("konsole", &[]),
+            ("xfce4-terminal", &[]),
+            ("kitty", &[]),
+            ("alacritty", &[]),
+            ("xterm", &[]),
+        ]
+    };
+    for (program, args) in candidates {
+        if git::process(program, root).args(*args).spawn().is_ok() {
+            return Ok(String::new());
+        }
+    }
+    Err("No terminal application was found.".into())
 }
 
 #[derive(Default)]
@@ -3563,43 +5248,55 @@ fn diff_row_pair(line: String, gutters: &[Option<u32>], paired: Option<&str>, cx
         }
     }
     let prefix = line.chars().next().unwrap_or(' ');
-    let (bg, fg) = diff_colors(prefix, cx);
+    let (bg, sign) = diff_colors(prefix, cx);
     let number = |value: Option<u32>| {
         div()
             .w(px(43.))
             .flex_shrink_0()
             .text_right()
+            .text_size(px(12.))
             .text_color(cx.theme().muted_foreground)
             .child(value.map(|value| value.to_string()).unwrap_or_default())
     };
     let line: SharedString = line.into();
-    let content =
-        StyledText::new(line.clone()).with_highlights(highlight.into_iter().map(|range| {
-            let tint = if prefix == '+' {
-                cx.theme().success
-            } else {
-                cx.theme().danger
-            };
+    // The sign carries the colour; the code stays in the ink so it reads as code.
+    let marked = matches!(prefix, '+' | '-').then(|| {
+        (
+            0..1,
+            HighlightStyle {
+                color: Some(sign),
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        )
+    });
+    let content = StyledText::new(line.clone()).with_highlights(marked.into_iter().chain(
+        highlight.into_iter().map(|range| {
             (
                 range,
                 HighlightStyle {
-                    background_color: Some(tint.opacity(0.24)),
+                    background_color: Some(sign.opacity(0.26)),
                     font_weight: Some(FontWeight::BOLD),
                     ..Default::default()
                 },
             )
-        }));
+        }),
+    ));
     #[cfg(windows)]
     let content =
         crate::accessibility::label(content, format!("diff-line-{gutters:?}").into(), line);
     row()
         .gap_2()
         .px_2()
-        .min_h(px(27.))
-        .text_size(px(15.))
-        .line_height(px(24.))
+        .min_h(px(CODE_ROW))
+        .text_size(px(CODE_SIZE))
+        .line_height(px(CODE_ROW))
         .bg(bg)
-        .text_color(fg)
+        .text_color(if prefix == '@' {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground
+        })
         .children(gutters.iter().copied().map(number))
         .child(div().min_w_0().flex_1().child(content))
 }

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,41 +13,10 @@ pub struct AccountDetails {
     pub author_email: String,
 }
 
-pub fn account_details(root: Option<&Path>) -> AccountDetails {
+/// What the Accounts page shows. `profile` is the GitHub account, looked up by the caller.
+pub fn account_details(root: Option<&Path>, profile: Result<(String, String)>) -> AccountDetails {
     let temp = std::env::temp_dir();
     let dir = root.unwrap_or(&temp);
-    let profile = run(
-        "gh",
-        &temp,
-        &[
-            "api",
-            "--hostname",
-            "github.com",
-            "user",
-            "--template",
-            r#"{{.login}}{{"\n"}}{{with .name}}{{.}}{{end}}"#,
-        ],
-    )
-    .and_then(|text| {
-        let mut lines = text.lines();
-        let login = lines.next().unwrap_or("").trim();
-        if login.is_empty() {
-            return Err("GitHub returned an empty account profile.".into());
-        }
-        Ok((
-            login.to_owned(),
-            lines.next().unwrap_or("").trim().to_owned(),
-        ))
-    })
-    .map_err(|error| {
-        if error.contains("gh auth login") || error.contains("401") {
-            "GitHub CLI needs sign-in. Run gh auth login, then refresh.".to_owned()
-        } else if error.starts_with("Could not start gh.") {
-            "GitHub CLI is unavailable. Install gh to verify your GitHub profile.".to_owned()
-        } else {
-            "Could not verify the GitHub profile. Check your connection and refresh.".to_owned()
-        }
-    });
     // GCM lists saved account names without retrieving credentials.
     let saved_logins = git(dir, &["credential-manager", "github", "list", "--no-ui"])
         .map(lines)
@@ -93,6 +63,12 @@ pub struct FileRow {
     pub staged: bool,
 }
 
+/// Lines added and removed by one patch.
+pub type LineCount = (u32, u32);
+
+/// Counting lines reads every changed file, so a larger change set goes without counts.
+const COUNTED_FILES: usize = 400;
+
 #[derive(Default)]
 pub struct ChangedFiles {
     pub entries: Vec<FileChange>,
@@ -102,9 +78,66 @@ pub struct ChangedFiles {
     query: String,
     pub staged_count: usize,
     pub conflict_count: usize,
+    /// Per entry: the lines in its staged patch, then in its working-tree patch.
+    lines: Vec<[Option<LineCount>; 2]>,
+    /// The lines in every staged patch together. `None` when nothing was counted.
+    pub staged_lines: Option<LineCount>,
+}
+
+/// What `git diff --numstat` reports per path. Binary files have no counts and are left out.
+fn line_counts(root: &Path, staged: bool) -> HashMap<String, LineCount> {
+    let mut args = vec!["diff", "--numstat", "-z", "--no-renames"];
+    if staged {
+        args.push("--cached");
+    }
+    let Ok(output) = git(root, &args) else {
+        return HashMap::new();
+    };
+    output
+        .split_terminator('\0')
+        .filter_map(|entry| {
+            let mut fields = entry.splitn(3, '\t');
+            let added = fields.next()?.parse().ok()?;
+            let removed = fields.next()?.parse().ok()?;
+            Some((fields.next()?.to_owned(), (added, removed)))
+        })
+        .collect()
 }
 
 impl ChangedFiles {
+    fn count_lines(&mut self, root: &Path) {
+        if self.entries.is_empty() || self.entries.len() > COUNTED_FILES {
+            return;
+        }
+        let count = |staged: bool, any: bool| {
+            if any {
+                line_counts(root, staged)
+            } else {
+                HashMap::new()
+            }
+        };
+        let staged = count(true, self.staged_count > 0);
+        let work = count(false, self.entries.iter().any(FileChange::has_work));
+        let mut total = (0, 0);
+        self.lines = self
+            .entries
+            .iter()
+            .map(|file| {
+                let lines = [staged.get(&file.path).copied(), work.get(&file.path).copied()];
+                if let (Some((added, removed)), false) = (lines[0], file.has_conflict()) {
+                    total = (total.0 + added, total.1 + removed);
+                }
+                lines
+            })
+            .collect();
+        self.staged_lines = Some(total);
+    }
+
+    /// Lines added and removed by the patch a row stands for.
+    pub fn lines(&self, row: FileRow) -> Option<LineCount> {
+        self.lines.get(row.index)?[usize::from(!row.staged)]
+    }
+
     fn new(entries: Vec<FileChange>) -> Self {
         let mut rows = Vec::with_capacity(entries.len());
         let mut staged_count = 0;
@@ -192,11 +225,17 @@ pub struct Snapshot {
     pub worktrees: Vec<String>,
     pub tags: Vec<String>,
     pub operation: Option<&'static str>,
+    /// Commits on this branch that its upstream does not have yet.
+    pub unpushed: HashSet<String>,
 }
 
 pub fn process(program: &str, directory: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(directory).stdin(Stdio::null());
+    if program == "git" {
+        // Reading status must not take the index lock from a Git command running in a terminal.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -224,12 +263,101 @@ fn result(output: Output, program: &str) -> Result<String> {
     })
 }
 
+/// Git as GitDesk runs it: paths are taken literally and it never waits for typed input.
+fn git_process(directory: &Path) -> Command {
+    let mut command = process("git", directory);
+    command.args(["--no-pager", "--literal-pathspecs"]);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// The newest line Git reported while talking to a remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub text: String,
+    pub percent: Option<u8>,
+}
+
+/// Shared between the thread running Git and the window that shows its progress.
+pub type Progress = std::sync::Arc<std::sync::Mutex<Option<Transfer>>>;
+
+pub fn latest(progress: &Progress) -> Option<Transfer> {
+    progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn clear(progress: &Progress) {
+    *progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Reads one report such as `Receiving objects:  45% (123/270), 1.20 MiB | 500 KiB/s`.
+fn transfer_line(line: &[u8]) -> Option<Transfer> {
+    let line = String::from_utf8_lossy(line);
+    let text = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let percent = text
+        .split(' ')
+        .find_map(|word| word.strip_suffix('%')?.parse().ok())
+        .filter(|percent| *percent <= 100);
+    (!text.is_empty()).then_some(Transfer { text, percent })
+}
+
+/// Runs a Git command that talks to a remote, publishing each progress report as it arrives.
+/// `args` must include `--progress`, because Git stays quiet when no terminal is attached.
+pub fn transfer(root: &Path, args: &[&str], progress: &Progress) -> Result<String> {
+    let mut child = git_process(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start git. {error}"))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    std::thread::scope(|scope| {
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        // Finished lines end with \n and are kept for the error message. A counter that is
+        // still running is redrawn with \r.
+        let mut messages = String::new();
+        let mut line = Vec::new();
+        for byte in BufReader::new(stderr).bytes() {
+            let byte = byte.map_err(|error| error.to_string())?;
+            if !matches!(byte, b'\r' | b'\n') {
+                line.push(byte);
+                continue;
+            }
+            if let Some(report) = transfer_line(&line) {
+                if byte == b'\n' && report.percent.is_none() && !report.text.ends_with("done.") {
+                    messages.push_str(&report.text);
+                    messages.push('\n');
+                }
+                *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+            }
+            line.clear();
+        }
+        messages.push_str(&String::from_utf8_lossy(&line));
+        let status = child.wait().map_err(|error| error.to_string())?;
+        let stdout = output
+            .join()
+            .map_err(|_| "Reading Git output failed.")?
+            .map_err(|error| error.to_string())?;
+        result(
+            Output {
+                status,
+                stdout,
+                stderr: messages.into_bytes(),
+            },
+            "git",
+        )
+    })
+}
+
 pub fn run(program: &str, directory: &Path, args: &[&str]) -> Result<String> {
-    let mut command = process(program, directory);
-    if program == "git" {
-        command.args(["--no-pager", "--literal-pathspecs"]);
-        command.env("GIT_TERMINAL_PROMPT", "0");
-    }
+    let mut command = if program == "git" {
+        git_process(directory)
+    } else {
+        process(program, directory)
+    };
     result(
         command
             .args(args)
@@ -393,6 +521,15 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
             Some((reference.to_owned(), subject.to_owned()))
         })
         .collect();
+    let mut files = ChangedFiles::new(worktree_status(&status));
+    files.count_lines(&root);
+    let unpushed = if counts.0 > 0 {
+        lines(git(&root, &["rev-list", "-n", "200", "@{upstream}..HEAD"])?)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
     Ok(Snapshot {
         branch,
         upstream,
@@ -403,7 +540,8 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
         behind: counts.1,
         commits,
         stashes,
-        files: ChangedFiles::new(worktree_status(&status)),
+        files,
+        unpushed,
         local: ref_list(&root, "refs/heads")?,
         remote: ref_list(&root, "refs/remotes")?,
         tags: ref_list(&root, "refs/tags")?,
@@ -458,10 +596,8 @@ fn read_preview(reader: impl Read) -> io::Result<(Vec<u8>, bool)> {
 }
 
 pub fn preview(root: &Path, args: &[&str]) -> Result<Preview> {
-    let mut child = process("git", root)
-        .args(["--no-pager", "--literal-pathspecs"])
+    let mut child = git_process(root)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -521,30 +657,107 @@ pub fn diff(root: &Path, file: &FileChange, staged: bool, whitespace: bool) -> R
 }
 
 pub fn stage_patch(root: &Path, patch: &str) -> Result<String> {
-    let mut child = process("git", root)
-        .args(["apply", "--cached", "--whitespace=nowarn", "-"])
+    apply_patch(root, patch, "--cached")
+}
+
+/// Removes a working-tree patch from the files on disk.
+pub fn discard_patch(root: &Path, patch: &str) -> Result<String> {
+    apply_patch(root, patch, "--reverse")
+}
+
+/// Runs a command that reads `input` on its standard input.
+pub fn feed(mut command: Command, program: &str, input: &str) -> Result<String> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| format!("Could not start {program}. {error}"))?;
     let write = child
         .stdin
         .take()
-        .ok_or("Git did not accept patch input.")?
-        .write_all(patch.as_bytes());
+        .ok_or_else(|| format!("{program} did not accept input."))?
+        .write_all(input.as_bytes());
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let response = result(output, "git")?;
+    let response = result(output, program)?;
     write.map_err(|e| e.to_string())?;
     Ok(response)
 }
 
-pub fn unstage(root: &Path, path: &str) -> Result<String> {
-    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
-        git(root, &["restore", "--staged", "--", path])
-    } else {
-        git(root, &["rm", "--cached", "-f", "--", path])
+fn apply_patch(root: &Path, patch: &str, mode: &str) -> Result<String> {
+    let mut command = process("git", root);
+    command.args(["apply", mode, "--whitespace=nowarn", "-"]);
+    feed(command, "git", patch)
+}
+
+/// Runs one Git command over many paths, a batch at a time so a large selection stays under
+/// the operating system's command-line length limit.
+fn for_paths<'a>(
+    root: &Path,
+    command: &[&str],
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    for batch in paths.chunks(100) {
+        git(root, &[command, &["--"], batch].concat())?;
     }
+    Ok(String::new())
+}
+
+pub fn stage(root: &Path, paths: &[String]) -> Result<String> {
+    for_paths(root, &["add"], paths.iter().map(String::as_str))
+}
+
+pub fn unstage(root: &Path, paths: &[String]) -> Result<String> {
+    let command: &[&str] = if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        &["restore", "--staged"]
+    } else {
+        &["rm", "--cached", "-r", "-f"]
+    };
+    for_paths(root, command, paths.iter().map(String::as_str))
+}
+
+/// Throws away the working-tree side of each file. Staged content is kept.
+pub fn discard(root: &Path, files: &[FileChange]) -> Result<String> {
+    let paths = |untracked: bool| {
+        files
+            .iter()
+            .filter(move |file| (file.index == '?') == untracked)
+            .map(|file| file.path.as_str())
+    };
+    for_paths(root, &["clean", "-f"], paths(true))?;
+    for_paths(root, &["restore", "--worktree"], paths(false))
+}
+
+/// The `.gitignore` line that matches exactly this repository-relative path.
+pub fn ignore_pattern(path: &str) -> String {
+    let mut pattern = String::from("/");
+    for character in path.chars() {
+        if matches!(character, '\\' | '*' | '?' | '[' | ']') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    if pattern.ends_with(' ') {
+        pattern.insert(pattern.len() - 1, '\\');
+    }
+    pattern
+}
+
+pub fn ignore(root: &Path, pattern: &str) -> Result<String> {
+    let file = root.join(".gitignore");
+    let mut rules = match std::fs::read_to_string(&file) {
+        Ok(rules) => rules,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("Could not read .gitignore. {error}")),
+    };
+    if !rules.is_empty() && !rules.ends_with('\n') {
+        rules.push('\n');
+    }
+    rules.push_str(pattern);
+    rules.push('\n');
+    std::fs::write(&file, rules).map_err(|error| format!("Could not update .gitignore. {error}"))?;
+    Ok(format!("Added {pattern} to .gitignore."))
 }
 
 pub fn new_repo(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -574,45 +787,60 @@ pub fn new_path(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-#[derive(Clone)]
-pub struct PullRequest {
-    pub number: String,
-    pub title: String,
-    pub head: String,
-    pub base: String,
+/// Checks out the branch of a pull request on `origin`. A branch of this repository is
+/// switched to as itself, so pushing updates the pull request. A branch from a fork becomes
+/// the local branch `pr/<number>`.
+pub fn checkout_pull_request(
+    root: &Path,
+    number: &str,
+    head: &str,
+    same_repository: bool,
+) -> Result<String> {
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("That is not a pull request number.".into());
+    }
+    if same_repository {
+        git(root, &["fetch", "origin", "--", head])?;
+        return git(root, &["switch", "--", head])
+            .or_else(|_| git(root, &["switch", "--track", &format!("origin/{head}")]));
+    }
+    let branch = format!("pr/{number}");
+    git(root, &["fetch", "origin", &format!("pull/{number}/head")])?;
+    if git(root, &["switch", "-c", &branch, "FETCH_HEAD"]).is_ok() {
+        return Ok(String::new());
+    }
+    // The branch is there from an earlier checkout: move to it and take the new commits.
+    git(root, &["switch", "--", &branch])?;
+    git(root, &["merge", "--ff-only", "FETCH_HEAD"])
 }
 
-pub fn pull_requests(root: &Path) -> Result<Vec<PullRequest>> {
-    let format = r#"{{range .}}{{.number}}{{"\x1f"}}{{.title}}{{"\x1f"}}{{.headRefName}}{{"\x1f"}}{{.baseRefName}}{{"\n"}}{{end}}"#;
-    let output = run(
-        "gh",
-        root,
-        &[
-            "pr",
-            "list",
-            "--limit",
-            "100",
-            "--json",
-            "number,title,headRefName,baseRefName",
-            "--template",
-            format,
-        ],
-    )?;
-    Ok(output
+/// Points `origin` at a newly created repository and pushes the current branch to it.
+pub fn publish(root: &Path, url: &str) -> Result<String> {
+    git(root, &["remote", "add", "origin", "--", url])?;
+    git(root, &["push", "--set-upstream", "origin", "HEAD"])
+}
+
+/// Splits a remote-tracking name such as `origin/feature/x` into its remote and branch.
+pub fn remote_branch(root: &Path, branch: &str) -> Result<(String, String)> {
+    let remotes = git(root, &["remote"])?;
+    // Remote names may contain slashes, so the longest configured prefix owns the branch.
+    remotes
         .lines()
-        .filter_map(|row| {
-            let mut fields = row.split('\x1f');
-            Some(PullRequest {
-                number: fields.next()?.to_owned(),
-                title: fields.next()?.to_owned(),
-                head: fields.next()?.to_owned(),
-                base: fields.next()?.to_owned(),
-            })
-        })
-        .collect())
+        .filter_map(|remote| Some((remote, branch.strip_prefix(remote)?.strip_prefix('/')?)))
+        .max_by_key(|(remote, _)| remote.len())
+        .map(|(remote, name)| (remote.to_owned(), name.to_owned()))
+        .ok_or_else(|| "This branch does not belong to a configured remote.".to_owned())
 }
 
-pub fn push_current(root: &Path) -> Result<String> {
+pub fn delete_remote_branch(root: &Path, branch: &str) -> Result<String> {
+    let (remote, name) = remote_branch(root, branch)?;
+    let reference = format!("refs/heads/{name}");
+    git(root, &["push", "--delete", "--", &remote, &reference])
+}
+
+/// Pushes the current branch. `force` overwrites the upstream only if it has not moved since
+/// the last fetch.
+pub fn push_current(root: &Path, force: bool, progress: &Progress) -> Result<String> {
     let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .map_err(|_| "Check out a branch before pushing.".to_owned())?;
     let branch = branch.trim_end_matches(['\r', '\n']);
@@ -628,31 +856,28 @@ pub fn push_current(root: &Path) -> Result<String> {
             if destination.starts_with("refs/heads/") && remote != "." =>
         {
             let refspec = format!("HEAD:{destination}");
-            git(
-                root,
-                &[
-                    "-c",
-                    "push.followTags=false",
-                    "push",
-                    "--",
-                    remote,
-                    &refspec,
-                ],
-            )
+            let mut args = vec!["-c", "push.followTags=false", "push", "--progress"];
+            if force {
+                args.push("--force-with-lease");
+            }
+            args.extend(["--", remote, &refspec]);
+            transfer(root, &args, progress)
         }
         (None, None) => {
             let refspec = format!("HEAD:refs/heads/{branch}");
-            git(
+            transfer(
                 root,
                 &[
                     "-c",
                     "push.followTags=false",
                     "push",
+                    "--progress",
                     "--set-upstream",
                     "--",
                     "origin",
                     &refspec,
                 ],
+                progress,
             )
         }
         _ => Err(
@@ -763,7 +988,77 @@ mod preview_tests {
 
 #[cfg(test)]
 mod changed_files_tests {
-    use super::{ChangedFiles, FileRow, worktree_status};
+    use super::{ChangedFiles, FileRow, Transfer, ignore_pattern, transfer_line, worktree_status};
+
+    #[test]
+    fn transfer_publishes_progress_and_returns_what_git_said_on_failure() {
+        let root = std::env::temp_dir().join(format!("gitdesk-transfer-{}", std::process::id()));
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("file.txt"), "text").unwrap();
+        let commit = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "First",
+        ];
+        for args in [&["init", "--quiet"][..], &["add", "--", "file.txt"], &commit] {
+            super::git(&source, args).unwrap();
+        }
+        // A file URL makes Git transfer a pack, as it does over the network.
+        let url = |folder: &str| {
+            let path = root.join(folder).to_str().unwrap().replace('\\', "/");
+            format!("file:///{}", path.trim_start_matches('/'))
+        };
+        let progress = super::Progress::default();
+        let clone = |from: &str, to: &str| {
+            let args = ["clone", "--progress", "--", &url(from), to];
+            super::transfer(&root, &args, &progress)
+        };
+        clone("source", "copy").unwrap();
+        assert!(root.join("copy").join("file.txt").is_file());
+        assert!(super::latest(&progress).is_some());
+        assert!(clone("missing", "none").unwrap_err().contains("missing"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transfer_lines_give_text_and_percent() {
+        let report = |text: &str, percent| {
+            Some(Transfer {
+                text: text.into(),
+                percent,
+            })
+        };
+        assert_eq!(
+            transfer_line(b"Receiving objects:  45% (123/270), 1.20 MiB | 500.00 KiB/s"),
+            report(
+                "Receiving objects: 45% (123/270), 1.20 MiB | 500.00 KiB/s",
+                Some(45)
+            )
+        );
+        assert_eq!(
+            transfer_line(b"remote: Compressing objects: 100% (2/2), done."),
+            report("remote: Compressing objects: 100% (2/2), done.", Some(100))
+        );
+        assert_eq!(
+            transfer_line(b" ! [rejected]        main -> main (fetch first)"),
+            report("! [rejected] main -> main (fetch first)", None)
+        );
+        assert_eq!(transfer_line(b"  "), None);
+    }
+
+    #[test]
+    fn ignore_patterns_are_anchored_and_match_literally() {
+        assert_eq!(ignore_pattern("target/debug.log"), "/target/debug.log");
+        assert_eq!(ignore_pattern("notes [v2]*.txt "), r"/notes \[v2\]\*.txt\ ");
+    }
 
     #[test]
     fn filtering_preserves_original_indices_and_separate_index_worktree_rows() {

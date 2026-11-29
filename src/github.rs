@@ -1,0 +1,538 @@
+//! GitHub.com without GitHub CLI.
+//!
+//! The sign-in is the credential Git itself uses for github.com. Git's credential helper
+//! keeps it, so GitDesk never writes a token to disk, and fetch, pull and push use the same
+//! account. Requests go to the GitHub REST API through curl.
+
+use crate::git::{self, Result};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const HOST: &str = "github.com";
+const API: &str = "https://api.github.com";
+
+pub const SIGNED_OUT: &str = "Sign in to GitHub to use this.";
+const NO_HELPER: &str = "Git has no credential helper that can sign in to GitHub on this computer. Install Git Credential Manager, or sign in with a token.";
+
+/// Where a sign-in is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Git's credential helper. GitDesk can sign in to it and out of it.
+    Git,
+    /// GitHub CLI, used when Git has nothing saved.
+    Cli,
+}
+
+/// A GitHub sign-in. The token is private to this module and is never logged or stored.
+#[derive(Clone)]
+pub struct Session {
+    token: String,
+    pub source: Source,
+}
+
+/// Login and display name of the signed-in account.
+pub type Profile = (String, String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequest {
+    pub number: String,
+    pub title: String,
+    pub head: String,
+    pub base: String,
+    /// The commit its checks ran on.
+    pub sha: String,
+    /// Whether the head branch lives in this repository rather than in a fork.
+    pub same_repository: bool,
+}
+
+/// Runs `git credential <action>` for github.com and returns what Git answers.
+fn credential(
+    directory: &Path,
+    action: &str,
+    fields: &[(&str, &str)],
+    interactive: bool,
+) -> Result<String> {
+    let mut command = git::process("git", directory);
+    command
+        .args(["credential", action])
+        // Only a credential helper may answer. A terminal or askpass prompt would ask for a
+        // password, which is not a GitHub sign-in.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "");
+    if !interactive {
+        // Git Credential Manager then answers from what it has saved and opens no window.
+        command.env("GCM_INTERACTIVE", "never");
+    }
+    let mut input = format!("protocol=https\nhost={HOST}\n");
+    for (key, value) in fields {
+        input.push_str(&format!("{key}={value}\n"));
+    }
+    input.push('\n');
+    git::feed(command, "git", &input)
+}
+
+fn field<'a>(reply: &'a str, key: &str) -> Option<&'a str> {
+    reply
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .filter(|value| !value.is_empty())
+}
+
+/// The saved sign-in, if there is one. Never opens a window.
+pub fn session(directory: &Path) -> Option<Session> {
+    if let Some(token) = credential(directory, "fill", &[], false)
+        .ok()
+        .as_deref()
+        .and_then(|reply| field(reply, "password"))
+    {
+        return Some(Session {
+            token: token.to_owned(),
+            source: Source::Git,
+        });
+    }
+    let token = git::run("gh", directory, &["auth", "token", "--hostname", HOST]).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| Session {
+        token: token.to_owned(),
+        source: Source::Cli,
+    })
+}
+
+/// Signs in through Git's credential helper. A helper that can sign in, such as Git
+/// Credential Manager, opens its own browser window. The credential it returns is checked
+/// with GitHub and then confirmed to Git, which is what makes the helper keep it.
+pub fn sign_in(directory: &Path) -> Result<(Session, Profile)> {
+    let reply = credential(directory, "fill", &[], true).map_err(|error| {
+        if error.contains("terminal prompts disabled") {
+            NO_HELPER.to_owned()
+        } else {
+            format!("The sign-in did not finish. {error}")
+        }
+    })?;
+    let token = field(&reply, "password").ok_or(NO_HELPER)?;
+    let session = Session {
+        token: token.to_owned(),
+        source: Source::Git,
+    };
+    let username = field(&reply, "username").unwrap_or_default();
+    match profile(&session) {
+        Ok(profile) => {
+            credential(
+                directory,
+                "approve",
+                &[("username", &profile.0), ("password", token)],
+                false,
+            )?;
+            Ok((session, profile))
+        }
+        Err(error) if error == EXPIRED => {
+            // A saved credential that GitHub no longer accepts is removed, so the next
+            // attempt opens the sign-in window instead of returning it again.
+            let _ = credential(
+                directory,
+                "reject",
+                &[("username", username), ("password", token)],
+                false,
+            );
+            Err("The saved GitHub sign-in no longer works and was removed. Sign in again.".into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Signs in with a personal access token, kept by Git's credential helper from then on.
+pub fn sign_in_with_token(directory: &Path, token: &str) -> Result<(Session, Profile)> {
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Paste the token on its own, without spaces or line breaks.".into());
+    }
+    let session = Session {
+        token: token.to_owned(),
+        source: Source::Git,
+    };
+    let profile = profile(&session).map_err(|error| {
+        if error == EXPIRED {
+            "GitHub did not accept that token. Check that it has not expired.".to_owned()
+        } else {
+            error
+        }
+    })?;
+    credential(
+        directory,
+        "approve",
+        &[("username", &profile.0), ("password", token)],
+        false,
+    )?;
+    // Git accepts a credential even when no helper is set up to keep it.
+    let kept = credential(directory, "fill", &[], false)
+        .ok()
+        .is_some_and(|reply| field(&reply, "password") == Some(token));
+    if !kept {
+        return Err("Git has no credential helper to keep the token, so the sign-in would be lost when GitDesk closes. Install Git Credential Manager, then try again.".into());
+    }
+    Ok((session, profile))
+}
+
+/// Removes the github.com credential from Git's credential helper. `login` names the
+/// account when it is known, for a helper that keeps more than one.
+pub fn sign_out(directory: &Path, login: &str) -> Result<()> {
+    let account = [("username", login)];
+    let fields = if login.is_empty() { &[][..] } else { &account[..] };
+    credential(directory, "reject", fields, false).map(|_| ())
+}
+
+const EXPIRED: &str = "GitHub did not accept the saved sign-in. Sign in again from Settings.";
+
+fn failure(error: &str) -> String {
+    let status = |code: &str| error.contains(&format!("error: {code}"));
+    if error.starts_with("Could not start curl.") {
+        "curl is unavailable. Install curl to use GitHub from GitDesk.".into()
+    } else if status("401") {
+        EXPIRED.into()
+    } else if status("403") {
+        "GitHub refused the request. The signed-in account may not have access to this repository, or the hourly request limit was reached.".into()
+    } else if status("404") {
+        "GitHub could not find this for the signed-in account.".into()
+    } else if status("422") {
+        "GitHub could not accept the request. The name may already be taken.".into()
+    } else {
+        format!("Could not reach GitHub. {error}")
+    }
+}
+
+/// A value inside double quotes in a curl config file.
+fn quoted(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// What curl reads on its standard input for one request. The token travels here, so it
+/// never appears in a command line that other programs on this computer can read.
+fn curl_config(token: &str, method: &str, path: &str, body: Option<&Value>) -> String {
+    let mut config = format!(
+        "url = \"{API}{}\"\nrequest = \"{method}\"\nuser-agent = \"GitDesk\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n",
+        quoted(path),
+        quoted(token),
+    );
+    if let Some(body) = body {
+        config.push_str(&format!(
+            "header = \"Content-Type: application/json\"\ndata = \"{}\"\n",
+            quoted(&body.to_string())
+        ));
+    }
+    config
+}
+
+/// Sends one request to the GitHub API and returns the JSON it answers with.
+fn request(session: &Session, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    let mut command = git::process("curl", &std::env::temp_dir());
+    command.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--max-time",
+        "30",
+        "--config",
+        "-",
+    ]);
+    let text = git::feed(
+        command,
+        "curl",
+        &curl_config(&session.token, method, path, body),
+    )
+    .map_err(|error| failure(&error))?;
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&text)
+        .map_err(|_| "GitHub sent an answer GitDesk could not read.".to_owned())
+}
+
+/// `owner/name` of a github.com remote URL.
+pub fn slug(remote: &str) -> Option<String> {
+    let remote = remote.trim();
+    let path = [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+        "git://github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        let (head, tail) = remote.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(tail)
+    })?;
+    let path = path.trim_end_matches('/');
+    let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (valid(owner) && valid(name)).then(|| format!("{owner}/{name}"))
+}
+
+/// A branch or tag name as part of a github.com address. Slashes stay as they are.
+pub fn encoded(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Address of a page of the repository `slug` on github.com.
+pub fn page(slug: &str, path: &str) -> String {
+    format!("https://{HOST}/{slug}{path}")
+}
+
+pub fn profile(session: &Session) -> Result<Profile> {
+    let user = request(session, "GET", "/user", None)?;
+    let login = user["login"]
+        .as_str()
+        .filter(|login| !login.is_empty())
+        .ok_or("GitHub returned an empty account profile.")?;
+    Ok((
+        login.to_owned(),
+        user["name"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// The account's repositories, most recently pushed first, as name and clone address.
+pub fn repositories(session: &Session) -> Result<Vec<(String, String)>> {
+    let list = request(session, "GET", "/user/repos?per_page=100&sort=pushed", None)?;
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|repository| {
+            Some((
+                repository["full_name"].as_str()?.to_owned(),
+                repository["clone_url"].as_str()?.to_owned(),
+            ))
+        })
+        .collect())
+}
+
+fn pulls(list: &Value, slug: &str) -> Vec<PullRequest> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pull| {
+            Some(PullRequest {
+                number: pull["number"].as_u64()?.to_string(),
+                title: pull["title"].as_str()?.to_owned(),
+                head: pull["head"]["ref"].as_str()?.to_owned(),
+                base: pull["base"]["ref"].as_str()?.to_owned(),
+                sha: pull["head"]["sha"].as_str()?.to_owned(),
+                same_repository: pull["head"]["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(slug)),
+            })
+        })
+        .collect()
+}
+
+pub fn pull_requests(session: &Session, slug: &str) -> Result<Vec<PullRequest>> {
+    let list = request(
+        session,
+        "GET",
+        &format!("/repos/{slug}/pulls?state=open&per_page=100"),
+        None,
+    )?;
+    Ok(pulls(&list, slug))
+}
+
+/// One line per check: name, state, outcome (`pass`, `fail`, `cancel` or `pending`) and
+/// link, separated by tabs. `runs` are check runs; `statuses` are the older commit statuses.
+fn check_lines(runs: &Value, statuses: &Value) -> String {
+    let outcome = |state: &str| match state {
+        "SUCCESS" => "pass",
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => "fail",
+        "CANCELLED" => "cancel",
+        _ => "pending",
+    };
+    let clean = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+    let mut lines = String::new();
+    let mut line = |name: &str, state: &str, link: &str| {
+        let state = state.to_uppercase();
+        lines.push_str(&format!(
+            "{}\t{state}\t{}\t{}\n",
+            clean(name),
+            outcome(&state),
+            clean(link)
+        ));
+    };
+    for run in runs["check_runs"].as_array().into_iter().flatten() {
+        line(
+            run["name"].as_str().unwrap_or("Check"),
+            run["conclusion"]
+                .as_str()
+                .or(run["status"].as_str())
+                .unwrap_or("UNKNOWN"),
+            run["details_url"].as_str().unwrap_or_default(),
+        );
+    }
+    for status in statuses["statuses"].as_array().into_iter().flatten() {
+        line(
+            status["context"].as_str().unwrap_or("Check"),
+            status["state"].as_str().unwrap_or("UNKNOWN"),
+            status["target_url"].as_str().unwrap_or_default(),
+        );
+    }
+    lines
+}
+
+/// The checks of one commit, in the form the pull request page reads.
+pub fn checks(session: &Session, slug: &str, sha: &str) -> Result<String> {
+    let runs = request(
+        session,
+        "GET",
+        &format!("/repos/{slug}/commits/{sha}/check-runs?per_page=100"),
+        None,
+    )?;
+    let statuses = request(
+        session,
+        "GET",
+        &format!("/repos/{slug}/commits/{sha}/status?per_page=100"),
+        None,
+    )?;
+    Ok(check_lines(&runs, &statuses))
+}
+
+/// Runs the failed jobs of a workflow run again.
+pub fn rerun_failed(session: &Session, slug: &str, run: &str) -> Result<()> {
+    request(
+        session,
+        "POST",
+        &format!("/repos/{slug}/actions/runs/{run}/rerun-failed-jobs"),
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Creates a private repository on the signed-in account and returns its clone address.
+pub fn create_repository(session: &Session, name: &str) -> Result<String> {
+    let created = request(
+        session,
+        "POST",
+        "/user/repos",
+        Some(&json!({ "name": name, "private": true })),
+    )?;
+    created["clone_url"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "GitHub created the repository but did not return its address.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_repository_from_github_remotes_only() {
+        for remote in [
+            "https://github.com/Jarvis095/GitDesk.git",
+            "https://GitHub.com/Jarvis095/GitDesk/",
+            "git@github.com:Jarvis095/GitDesk.git",
+            "ssh://git@github.com/Jarvis095/GitDesk",
+        ] {
+            assert_eq!(slug(remote).as_deref(), Some("Jarvis095/GitDesk"), "{remote}");
+        }
+        for remote in [
+            "https://gitlab.com/owner/name.git",
+            "https://github.com.evil.example/owner/name",
+            "https://github.com/owner",
+            "https://github.com/owner/name/extra",
+            "https://github.com/owner/na me",
+            "",
+        ] {
+            assert_eq!(slug(remote), None, "{remote}");
+        }
+    }
+
+    #[test]
+    fn encodes_branch_names_for_an_address() {
+        assert_eq!(encoded("feature/a b#1"), "feature/a%20b%231");
+        assert_eq!(page("o/r", "/pull/7"), "https://github.com/o/r/pull/7");
+    }
+
+    #[test]
+    fn keeps_the_token_and_the_body_inside_their_quotes() {
+        let config = curl_config(
+            "t\"ok\\en",
+            "POST",
+            "/user/repos",
+            Some(&json!({ "name": "a\"b" })),
+        );
+        assert!(config.contains("url = \"https://api.github.com/user/repos\"\n"));
+        assert!(config.contains("header = \"Authorization: Bearer t\\\"ok\\\\en\"\n"));
+        assert!(config.contains("data = \"{\\\"name\\\":\\\"a\\\\\\\"b\\\"}\"\n"));
+        assert!(!curl_config("t", "GET", "/user", None).contains("data ="));
+    }
+
+    #[test]
+    fn reads_open_pull_requests() {
+        let list = json!([
+            {
+                "number": 12,
+                "title": "Add sign-in",
+                "head": { "ref": "sign-in", "sha": "abc123", "repo": { "full_name": "Owner/Repo" } },
+                "base": { "ref": "main" }
+            },
+            {
+                "number": 13,
+                "title": "From a fork",
+                "head": { "ref": "patch-1", "sha": "def456", "repo": { "full_name": "someone/repo" } },
+                "base": { "ref": "main" }
+            },
+            { "number": 14, "title": "Head repository deleted", "head": { "ref": "gone", "sha": "0", "repo": null }, "base": { "ref": "main" } },
+            { "title": "No number" }
+        ]);
+        let pulls = pulls(&list, "owner/repo");
+        assert_eq!(pulls.len(), 3);
+        assert_eq!(pulls[0].number, "12");
+        assert_eq!((pulls[0].head.as_str(), pulls[0].base.as_str()), ("sign-in", "main"));
+        assert_eq!(pulls[0].sha, "abc123");
+        assert!(pulls[0].same_repository);
+        assert!(!pulls[1].same_repository);
+        assert!(!pulls[2].same_repository);
+    }
+
+    #[test]
+    fn lists_check_runs_and_commit_statuses() {
+        let runs = json!({ "check_runs": [
+            { "name": "build", "status": "completed", "conclusion": "success", "details_url": "https://github.com/o/r/actions/runs/1/job/2" },
+            { "name": "test\tall", "status": "completed", "conclusion": "failure", "details_url": "https://github.com/o/r/actions/runs/9/job/3" },
+            { "name": "deploy", "status": "in_progress", "conclusion": null, "details_url": null },
+            { "name": "lint", "status": "completed", "conclusion": "cancelled" }
+        ]});
+        let statuses = json!({ "statuses": [
+            { "context": "ci/legacy", "state": "error", "target_url": "https://ci.example/1" }
+        ]});
+        assert_eq!(
+            check_lines(&runs, &statuses),
+            "build\tSUCCESS\tpass\thttps://github.com/o/r/actions/runs/1/job/2\n\
+             test all\tFAILURE\tfail\thttps://github.com/o/r/actions/runs/9/job/3\n\
+             deploy\tIN_PROGRESS\tpending\t\n\
+             lint\tCANCELLED\tcancel\t\n\
+             ci/legacy\tERROR\tfail\thttps://ci.example/1\n"
+        );
+        assert_eq!(check_lines(&Value::Null, &Value::Null), "");
+    }
+
+    #[test]
+    fn explains_refused_requests() {
+        assert_eq!(
+            failure("curl: (22) The requested URL returned error: 401"),
+            EXPIRED
+        );
+        assert!(failure("Could not start curl. not found").starts_with("curl is unavailable"));
+        assert!(failure("curl: (6) Could not resolve host").starts_with("Could not reach GitHub."));
+    }
+}

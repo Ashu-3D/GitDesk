@@ -2113,6 +2113,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "raw-window-handle",
+ "serde_json",
  "windows 0.62.2",
 ]
 

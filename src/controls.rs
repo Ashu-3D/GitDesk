@@ -189,3 +189,15 @@ pub fn readable(key: impl Into<SharedString>, value: impl Into<SharedString>) ->
         value.into_any_element()
     }
 }
+
+/// Text kept to one line, ending in an ellipsis when it does not fit.
+///
+/// gpui's own `truncate` turns wrapping off, and unwrapped text keeps its first measurement,
+/// which is taken before the width is known. The text is then clipped with no ellipsis.
+/// Clamping wrapped text to one line is measured again once the width is known.
+pub trait OneLine: Styled + Sized {
+    fn one_line(self) -> Self {
+        self.line_clamp(1).text_ellipsis()
+    }
+}
+impl<T: Styled> OneLine for T {}

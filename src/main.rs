@@ -4,15 +4,20 @@
 mod accessibility;
 mod branch_path;
 mod controls;
+mod editors;
 mod git;
+mod github;
 mod icons;
+mod update;
 mod views;
 
 use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme, ThemeMode, input::InputState};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -56,37 +61,39 @@ impl Appearance {
         }
         let theme = Theme::global_mut(cx);
         let dark = theme.is_dark();
-        theme.font_family = "Instrument Sans".into();
-        if cfg!(windows) {
-            theme.mono_font_family = "Consolas".into();
-        }
-        theme.font_size = px(16.);
-        theme.radius = px(6.);
-        theme.background = rgb(if dark { 0x161f25 } else { 0xffffff }).into();
-        theme.foreground = rgb(if dark { 0xe5edf0 } else { 0x18232d }).into();
-        theme.muted = rgb(if dark { 0x202c33 } else { 0xf2f4f6 }).into();
-        theme.muted_foreground = rgb(if dark { 0xaebdc4 } else { 0x536471 }).into();
-        theme.border = rgb(if dark { 0x394951 } else { 0xdbe1e7 }).into();
-        theme.input = rgb(if dark { 0x70838c } else { 0x788993 }).into();
-        theme.accent = rgb(if dark { 0x1f433f } else { 0xe3f1ee }).into();
+        // Label black on white. Orange is the next action, blue is keyboard focus, and green
+        // and red are lines added and removed. The dark theme swaps the two inks.
+        theme.font_family = "Barlow".into();
+        theme.mono_font_family = "Chivo Mono".into();
+        theme.font_size = px(14.);
+        theme.radius = px(3.);
+        theme.background = rgb(if dark { 0x0e0e0d } else { 0xffffff }).into();
+        theme.foreground = rgb(if dark { 0xf1f1ee } else { 0x0a0a0a }).into();
+        theme.muted = rgb(if dark { 0x1b1b19 } else { 0xf1f1ee }).into();
+        theme.muted_foreground = rgb(if dark { 0xa8a8a2 } else { 0x5a5a56 }).into();
+        theme.border = rgb(if dark { 0x34342f } else { 0xdcdcd8 }).into();
+        theme.input = rgb(if dark { 0xb8b8b2 } else { 0x0a0a0a }).into();
+        theme.accent = rgb(if dark { 0x2c2c29 } else { 0xe8e8e3 }).into();
         theme.accent_foreground = theme.foreground;
-        theme.secondary = rgb(if dark { 0x25343c } else { 0xf8fafb }).into();
+        theme.secondary = theme.muted;
         theme.secondary_foreground = theme.foreground;
-        theme.secondary_hover = rgb(if dark { 0x32464f } else { 0xe8eff1 }).into();
-        theme.secondary_active = theme.accent;
-        theme.success = rgb(if dark { 0x94e4b9 } else { 0x236040 }).into();
-        theme.danger = rgb(if dark { 0xf2a7a9 } else { 0x9b303b }).into();
-        theme.primary = rgb(if dark { 0x176e64 } else { 0x09695e }).into();
-        theme.primary_foreground = rgb(0xffffff).into();
-        theme.primary_hover = rgb(0x12786c).into();
-        theme.primary_active = rgb(0x0b5b52).into();
-        theme.ring = rgb(if dark { 0x0cb0a9 } else { 0x2c8b7f }).into();
+        theme.secondary_hover = theme.accent;
+        theme.secondary_active = theme.border;
+        theme.success = rgb(if dark { 0x5fcf80 } else { 0x1a7f37 }).into();
+        theme.danger = rgb(if dark { 0xff8674 } else { 0xc2281b }).into();
+        theme.primary = rgb(0xff5a00).into();
+        theme.primary_foreground = rgb(0x0a0a0a).into();
+        theme.primary_hover = rgb(0xff7a33).into();
+        theme.primary_active = rgb(0xe04e00).into();
+        theme.ring = rgb(if dark { 0x7fb0ff } else { 0x1456c4 }).into();
+        theme.popover = theme.background;
+        theme.popover_foreground = theme.foreground;
         theme.scrollbar_show = gpui_component::scroll::ScrollbarShow::Always;
-        theme.scrollbar = theme.muted;
-        theme.scrollbar_thumb = rgb(if dark { 0x71858a } else { 0x75868b }).into();
+        theme.scrollbar = theme.background;
+        theme.scrollbar_thumb = rgb(if dark { 0x6e6e68 } else { 0x8a8a84 }).into();
         theme.scrollbar_thumb_hover = theme.foreground;
-        theme.caret = theme.ring;
-        theme.selection = theme.ring.opacity(0.32);
+        theme.caret = theme.foreground;
+        theme.selection = theme.ring.opacity(0.28);
         window.refresh();
     }
 }
@@ -149,26 +156,39 @@ enum SettingsTab {
     Accounts,
     Git,
     Integrations,
+    Updates,
 }
 
 #[derive(Clone)]
 enum Form {
     NewRepository,
     Clone,
-    NewBranch,
+    /// Starts at the given commit, or at HEAD.
+    NewBranch(Option<String>),
     RenameBranch(String),
     NewTag(String),
     NewWorktree,
     Remote,
     Identity,
+    /// Signs in to GitHub with a personal access token.
+    Token,
+}
+
+/// The GitHub sign-in as the window knows it.
+enum Account {
+    /// The saved sign-in is still being looked up.
+    Checking,
+    SignedOut,
+    SignedIn(github::Session),
 }
 
 impl Form {
     fn title(&self) -> &'static str {
         match self {
+            Self::Token => "Sign in with a token",
             Self::NewRepository => "New repository",
             Self::Clone => "Clone repository",
-            Self::NewBranch => "New branch",
+            Self::NewBranch(_) => "New branch",
             Self::RenameBranch(_) => "Rename branch",
             Self::NewTag(_) => "Create tag",
             Self::NewWorktree => "Create worktree",
@@ -180,11 +200,12 @@ impl Form {
         match self {
             Self::NewRepository => ("Repository name", Some("Parent folder")),
             Self::Clone => ("Repository URL", Some("Destination folder (must be new)")),
-            Self::NewBranch | Self::RenameBranch(_) => ("Branch name", None),
+            Self::NewBranch(_) | Self::RenameBranch(_) => ("Branch name", None),
             Self::NewTag(_) => ("Tag name", None),
             Self::NewWorktree => ("New folder path", Some("New branch name")),
             Self::Remote => ("Remote URL", None),
             Self::Identity => ("Name", Some("Email")),
+            Self::Token => ("Personal access token with the repo scope", None),
         }
     }
 }
@@ -225,14 +246,26 @@ struct GitDesk {
     recent: Vec<PathBuf>,
     details: Details,
     current_file: Option<(git::FileChange, bool)>,
+    /// Rows picked with Ctrl/Cmd-click or Shift-click, as (path, staged). Group actions use
+    /// these; the diff still shows `current_file`.
+    selected: HashSet<(String, bool)>,
     history_id: Option<String>,
     branch_selection: Option<(String, bool)>,
     stash_selection: Option<String>,
-    pr_selection: Option<git::PullRequest>,
-    pull_requests: Option<git::Result<Vec<git::PullRequest>>>,
+    account: Account,
+    /// How the last look at the sign-in ended: `signed`, `skipped`, or empty on a first run.
+    /// It decides whether the window opens on the sign-in screen.
+    sign_in_note: String,
+    pr_selection: Option<github::PullRequest>,
+    pull_requests: Option<git::Result<Vec<github::PullRequest>>>,
     pull_task: Option<Task<()>>,
     form: Option<Form>,
+    /// The editor chosen in Settings. Without one, the first detected editor is the default.
     editor: Option<PathBuf>,
+    /// Editors detected on this machine.
+    found: Vec<editors::Editor>,
+    /// Every editor the menus offer: `editor` when it was picked by hand, then `found`.
+    editors: std::rc::Rc<[editors::Editor]>,
     settings_tab: SettingsTab,
     accounts: Option<git::AccountDetails>,
     account_task: Option<Task<()>>,
@@ -254,7 +287,6 @@ struct GitDesk {
     compact_split: bool,
     more_commit: bool,
     show_repo_actions: bool,
-    show_diff_options: bool,
     show_graph: bool,
     show_history_files: bool,
     show_branch_tools: bool,
@@ -263,6 +295,12 @@ struct GitDesk {
     whitespace: bool,
     appearance: Appearance,
     busy: bool,
+    /// Counts started jobs so a background refresh never overwrites newer state.
+    generation: u64,
+    sync_task: Option<Task<()>>,
+    progress: git::Progress,
+    update: update::Status,
+    update_task: Option<Task<()>>,
     status: String,
     error: bool,
 }
@@ -285,6 +323,48 @@ impl GitDesk {
         let message =
             cx.new(|cx| InputState::new(window, cx).placeholder("Summary of these changes"));
         cx.observe(&message, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.sync(cx);
+            }
+        })
+        .detach();
+        cx.spawn(async move |view, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { editors::detect() })
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                app.found = found;
+                app.editors = editors::list(app.editor.as_deref(), &app.found);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |view, cx| {
+            let session = cx
+                .background_executor()
+                .spawn(async { github::session(&std::env::temp_dir()) })
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                app.account = match session {
+                    Some(session) => Account::SignedIn(session),
+                    None => Account::SignedOut,
+                };
+                // A sign-in that has gone away since last time is asked for again.
+                let note = match (&app.account, app.sign_in_note.as_str()) {
+                    (Account::SignedIn(_), _) => "signed",
+                    (_, "skipped") => "skipped",
+                    _ => "",
+                };
+                app.note_sign_in(note);
+                cx.notify();
+            });
+        })
+        .detach();
+        let editor = Some(settings_read("editor"))
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         Self {
             page: Page::Repositories,
             repo: None,
@@ -295,16 +375,19 @@ impl GitDesk {
                 .collect(),
             details: Details::default(),
             current_file: None,
+            selected: HashSet::new(),
             history_id: None,
             branch_selection: None,
             stash_selection: None,
+            account: Account::Checking,
+            sign_in_note: settings_read("github").trim().to_owned(),
             pr_selection: None,
             pull_requests: None,
             pull_task: None,
             form: None,
-            editor: Some(settings_read("editor"))
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+            editors: editors::list(editor.as_deref(), &[]),
+            editor,
+            found: Vec::new(),
             settings_tab: SettingsTab::Accounts,
             accounts: None,
             account_task: None,
@@ -333,7 +416,6 @@ impl GitDesk {
             compact_split: false,
             more_commit: false,
             show_repo_actions: false,
-            show_diff_options: false,
             show_graph: false,
             show_history_files: false,
             show_branch_tools: false,
@@ -341,6 +423,11 @@ impl GitDesk {
             dialog_focus: cx.focus_handle(),
             whitespace: false,
             busy: false,
+            generation: 0,
+            sync_task: None,
+            progress: git::Progress::default(),
+            update: update::Status::default(),
+            update_task: None,
             status: "Ready".into(),
             error: false,
         }
@@ -386,6 +473,8 @@ impl GitDesk {
             return;
         }
         self.busy = true;
+        self.generation += 1;
+        git::clear(&self.progress);
         self.report(label, false, cx);
         let task = cx.background_executor().spawn(async move { task() });
         cx.spawn_in(window, async move |view, cx| {
@@ -406,12 +495,118 @@ impl GitDesk {
         self.repo.as_ref().map(|repo| repo.root.clone())
     }
 
+    fn session(&self) -> Option<github::Session> {
+        match &self.account {
+            Account::SignedIn(session) => Some(session.clone()),
+            _ => None,
+        }
+    }
+
+    /// `owner/name` of this repository on github.com, read from its origin remote.
+    fn github_slug(&self) -> Option<String> {
+        github::slug(self.repo.as_ref()?.origin.as_deref()?)
+    }
+
+    /// Whether the window shows the sign-in screen instead of its pages.
+    fn wants_sign_in(&self) -> bool {
+        match self.account {
+            Account::SignedIn(_) => false,
+            Account::SignedOut => self.sign_in_note != "skipped",
+            // Until the lookup answers, a first run already shows the sign-in screen, so the
+            // pages do not flash past on the way to it.
+            Account::Checking => self.sign_in_note.is_empty(),
+        }
+    }
+
+    fn note_sign_in(&mut self, note: &str) {
+        if self.sign_in_note != note {
+            self.sign_in_note = note.to_owned();
+            let _ = settings_write("github", note);
+        }
+    }
+
+    fn sign_in(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let directory = std::env::temp_dir();
+        self.job(
+            "Waiting for the GitHub sign-in window…",
+            window,
+            cx,
+            move || github::sign_in(&directory),
+            Self::signed_in,
+        );
+    }
+
+    fn signed_in(
+        &mut self,
+        (session, profile): (github::Session, github::Profile),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.account = Account::SignedIn(session);
+        self.note_sign_in("signed");
+        self.form = None;
+        self.field
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.pull_requests = None;
+        self.report(
+            format!("Signed in to GitHub as {}.", profile.0),
+            false,
+            cx,
+        );
+        self.refresh_accounts(cx);
+        if self.page == Page::PullRequests {
+            self.load_pulls(window, cx);
+        }
+    }
+
+    fn skip_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.note_sign_in("skipped");
+        self.report("Ready", false, cx);
+    }
+
+    fn sign_out(&mut self, login: String, window: &Window, cx: &mut Context<Self>) {
+        let directory = std::env::temp_dir();
+        self.job(
+            "Signing out of GitHub…",
+            window,
+            cx,
+            move || {
+                github::sign_out(&directory, &login)?;
+                // GitHub CLI may still hold a sign-in of its own.
+                Ok(github::session(&directory))
+            },
+            |app, session, _, cx| {
+                let remaining = session.is_some();
+                app.account = session.map_or(Account::SignedOut, Account::SignedIn);
+                // Signing out on purpose is not answered with the sign-in screen.
+                app.note_sign_in(if remaining { "signed" } else { "skipped" });
+                app.pull_requests = None;
+                app.pr_selection = None;
+                app.report(
+                    if remaining {
+                        "Signed out of Git's credential manager. GitHub CLI is still signed in."
+                    } else {
+                        "Signed out of GitHub."
+                    },
+                    false,
+                    cx,
+                );
+                app.refresh_accounts(cx);
+            },
+        );
+    }
+
     fn refresh_accounts(&mut self, cx: &mut Context<Self>) {
         self.accounts = None;
         let root = self.root();
-        let task = cx
-            .background_executor()
-            .spawn(async move { git::account_details(root.as_deref()) });
+        let session = self.session();
+        let task = cx.background_executor().spawn(async move {
+            let profile = match &session {
+                Some(session) => github::profile(session),
+                None => Err("Not signed in to GitHub.".to_owned()),
+            };
+            git::account_details(root.as_deref(), profile)
+        });
         self.account_task = Some(cx.spawn(async move |view, cx| {
             let accounts = task.await;
             let _ = view.update(cx, |app, cx| {
@@ -431,12 +626,12 @@ impl GitDesk {
             self.commit_scroll = ScrollHandle::new();
         }
         self.show_repo_actions = false;
-        self.show_diff_options = false;
         if page == Page::Settings && self.settings_tab == SettingsTab::Accounts {
             self.refresh_accounts(cx);
         }
         self.details = Details::default();
         self.current_file = None;
+        self.selected.clear();
         self.history_id = None;
         self.branch_selection = None;
         self.stash_selection = None;
@@ -466,9 +661,9 @@ impl GitDesk {
         {
             self.load_pulls(window, cx);
         } else if page == Page::PullRequests
-            && let Some(pr) = &self.pr_selection
+            && let Some(pr) = self.pr_selection.clone()
         {
-            self.inspect_pr_checks(pr.number.clone(), window, cx);
+            self.inspect_pr_checks(&pr, window, cx);
         }
         if let Some(repo) = &self.repo {
             if page == Page::Changes {
@@ -602,14 +797,7 @@ impl GitDesk {
         self.recent.retain(|p| p != &repo.root);
         self.recent.insert(0, repo.root.clone());
         self.recent.truncate(24);
-        let value = self
-            .recent
-            .iter()
-            .filter_map(|p| p.to_str())
-            .filter(|p| !p.contains('\n'))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let saved = settings_write("repositories", &value);
+        let saved = self.save_recent();
         self.file_scroll = UniformListScrollHandle::new();
         self.repo = Some(repo);
         self.pull_task = None;
@@ -670,45 +858,54 @@ impl GitDesk {
             if let Ok(Ok(Some(mut paths))) = selected.await
                 && let Some(path) = paths.pop()
             {
-                let _ = view.update_in(cx, |app, _, cx| {
-                    let Some(value) = path.to_str() else {
-                        app.report("This application path cannot be saved as text.", true, cx);
-                        return;
-                    };
-                    match settings_write("editor", value) {
-                        Ok(()) => {
-                            app.editor = Some(path);
-                            app.report("External editor saved.", false, cx);
-                        }
-                        Err(e) => app.report(e, true, cx),
-                    }
-                });
+                let _ = view.update_in(cx, |app, _, cx| app.set_editor(path, cx));
             }
         })
         .detach();
     }
 
-    fn launch_editor(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+    /// Makes `path` the editor behind Open in editor and its shortcut.
+    fn set_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(value) = path.to_str() else {
+            self.report("This application path cannot be saved as text.", true, cx);
             return;
         };
+        match settings_write("editor", value) {
+            Ok(()) => {
+                self.editors = editors::list(Some(&path), &self.found);
+                self.editor = Some(path);
+                self.report("External editor saved.", false, cx);
+            }
+            Err(e) => self.report(e, true, cx),
+        }
+    }
+
+    /// The editor chosen in Settings, or else the first one found on this machine.
+    fn default_editor(&self) -> Option<&editors::Editor> {
+        self.editors
+            .iter()
+            .find(|found| Some(&found.path) == self.editor.as_ref())
+            .or(self.editors.first())
+    }
+
+    /// Opens a file or folder in `editor`, or in the default editor when none is named.
+    fn launch_editor(
+        &mut self,
+        editor: Option<PathBuf>,
+        path: PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = editor.or_else(|| self.default_editor().map(|found| found.path.clone()));
+        let Some(editor) = editor else {
+            return self.report(
+                "No editor was found. Choose one in Settings → Integrations.",
+                true,
+                cx,
+            );
+        };
         self.external("Opening editor…", window, cx, move |root| {
-            #[cfg(target_os = "macos")]
-            let mut command = if editor.extension().is_some_and(|ext| ext == "app") {
-                let mut app = std::process::Command::new("open");
-                app.arg("-a").arg(&editor);
-                app
-            } else {
-                std::process::Command::new(&editor)
-            };
-            #[cfg(not(target_os = "macos"))]
-            let mut command = std::process::Command::new(&editor);
-            command
-                .current_dir(root)
-                .arg(path)
-                .spawn()
-                .map_err(|e| format!("Could not open editor. {e}"))?;
-            Ok(String::new())
+            editors::open(&editor, root, &path).map(|()| String::new())
         });
     }
 
@@ -725,7 +922,160 @@ impl GitDesk {
             self.pull_requests = None;
             self.pr_selection = None;
         }
+        if !self.selected.is_empty() {
+            let rows: HashSet<(&str, bool)> = snapshot
+                .files
+                .visible()
+                .iter()
+                .map(|row| (&snapshot.files.entries[row.index], row.staged))
+                .filter(|(file, _)| !file.has_conflict())
+                .map(|(file, staged)| (file.path.as_str(), staged))
+                .collect();
+            self.selected
+                .retain(|(path, staged)| rows.contains(&(path.as_str(), *staged)));
+        }
         self.repo = Some(snapshot);
+    }
+
+    /// Plain click opens the file. Ctrl/Cmd-click adds or removes it from the selection, and
+    /// Shift-click selects every row from the open file to this one.
+    fn click_file(
+        &mut self,
+        file: git::FileChange,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = window.modifiers();
+        // A conflicted file is never part of a group: staging it would mark it resolved.
+        let group = (modifiers.shift || modifiers.secondary()) && !file.has_conflict();
+        let anchor = self
+            .current_file
+            .as_ref()
+            .filter(|(file, _)| !file.has_conflict())
+            .map(|(file, staged)| (file.path.clone(), *staged));
+        if !group {
+            self.selected.clear();
+            return self.select_file(file, staged, window, cx);
+        }
+        let clicked = (file.path, staged);
+        let range = self.repo.as_ref().filter(|_| modifiers.shift).and_then(|repo| {
+            let rows = repo.files.visible();
+            let row = |ix: usize| (&repo.files.entries[rows[ix].index], rows[ix].staged);
+            let position = |(path, staged): &(String, bool)| {
+                (0..rows.len()).find(|&ix| row(ix).1 == *staged && row(ix).0.path == *path)
+            };
+            let (from, to) = (position(anchor.as_ref()?)?, position(&clicked)?);
+            Some(
+                (from.min(to)..=from.max(to))
+                    .map(row)
+                    .filter(|(file, _)| !file.has_conflict())
+                    .map(|(file, staged)| (file.path.clone(), staged))
+                    .collect(),
+            )
+        });
+        if let Some(range) = range {
+            self.selected = range;
+        } else {
+            if self.selected.is_empty() {
+                self.selected.extend(anchor);
+            }
+            if !self.selected.remove(&clicked) {
+                self.selected.insert(clicked);
+            }
+        }
+        cx.notify();
+    }
+
+    /// How many selected rows a group action on this row covers: the selected rows on the same
+    /// side when the row is part of a selection of several, otherwise just this row.
+    fn group_size(&self, path: &str, staged: bool) -> usize {
+        if self.selected.len() > 1 && self.selected.contains(&(path.to_owned(), staged)) {
+            self.selected.iter().filter(|row| row.1 == staged).count()
+        } else {
+            1
+        }
+    }
+
+    /// The files behind [`Self::group_size`].
+    fn group(&self, file: &git::FileChange, staged: bool) -> Vec<git::FileChange> {
+        match &self.repo {
+            Some(repo) if self.group_size(&file.path, staged) > 1 => repo
+                .files
+                .entries
+                .iter()
+                .filter(|entry| self.selected.contains(&(entry.path.clone(), staged)))
+                .cloned()
+                .collect(),
+            _ => vec![file.clone()],
+        }
+    }
+
+    /// Moves a row, or the selection it belongs to, into the commit or back out of it.
+    fn include(
+        &mut self,
+        file: &git::FileChange,
+        staged: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<String> = self
+            .group(file, staged)
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        let label = match (staged, paths.len()) {
+            (true, 1) => "Unstaging file…",
+            (true, _) => "Unstaging files…",
+            (false, 1) => "Staging file…",
+            (false, _) => "Staging files…",
+        };
+        self.mutate(label, window, cx, move |root| {
+            if staged {
+                git::unstage(root, &paths)
+            } else {
+                git::stage(root, &paths)
+            }
+        });
+    }
+
+    /// Starts showing transfer progress until the running job ends, and returns the handle the
+    /// job reports through.
+    fn watch_progress(&self, cx: &mut Context<Self>) -> git::Progress {
+        let progress = self.progress.clone();
+        cx.spawn(async move |view, cx| {
+            let mut shown = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let latest = git::latest(&progress);
+                let changed = latest != shown;
+                shown = latest;
+                let running = view.update(cx, |app, cx| {
+                    if changed {
+                        cx.notify();
+                    }
+                    app.busy
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.progress.clone()
+    }
+
+    /// Runs a Git command that talks to a remote, with its progress in the status bar.
+    fn transfer(&mut self, args: &[&str], label: &str, window: &Window, cx: &mut Context<Self>) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let progress = self.watch_progress(cx);
+        self.mutate(label, window, cx, move |root| {
+            let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+            args.push("--progress");
+            git::transfer(root, &args, &progress)
+        });
     }
 
     fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -749,25 +1099,7 @@ impl GitDesk {
             move || Ok((action(&root), git::snapshot(&root))),
             |app, (action, snapshot), _, cx| {
                 if let Ok(snapshot) = snapshot.as_ref() {
-                    let previous = app
-                        .current_file
-                        .as_ref()
-                        .map(|(file, staged)| (file.path.clone(), *staged));
-                    app.current_file = previous.and_then(|(path, staged)| {
-                        snapshot
-                            .files
-                            .entries
-                            .iter()
-                            .find(|file| {
-                                file.path == path
-                                    && if staged {
-                                        file.has_staged()
-                                    } else {
-                                        file.has_work()
-                                    }
-                            })
-                            .map(|file| (file.clone(), staged))
-                    });
+                    app.reselect(snapshot);
                 }
                 let failure = action
                     .as_ref()
@@ -812,19 +1144,39 @@ impl GitDesk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ask(
+            message,
+            "Check the selected repository and branch before continuing.",
+            "Continue",
+            window,
+            cx,
+            move |app, window, cx| app.command(args, "Running Git…", window, cx),
+        );
+    }
+
+    /// Asks before a change that is hard to undo, then runs it if the same repository is open.
+    fn ask(
+        &mut self,
+        message: &str,
+        detail: &str,
+        accept: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let expected = self.root();
         let choice = window.prompt(
             PromptLevel::Warning,
             message,
-            Some("Check the selected repository and branch before continuing."),
-            &["Cancel", "Continue"],
+            Some(detail),
+            &["Cancel", accept],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
             if let Ok(1) = choice.await {
                 let _ = view.update_in(cx, |app, window, cx| {
                     if app.root() == expected {
-                        app.command(args, "Running Git…", window, cx);
+                        then(app, window, cx);
                     }
                 });
             }
@@ -832,23 +1184,286 @@ impl GitDesk {
         .detach();
     }
 
-    fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let expected = self.root();
-        let choice = window.prompt(
-            PromptLevel::Warning, "Push the current branch?",
-            Some("GitDesk will push only the current branch to its configured upstream, or to origin if it is unpublished."),
-            &["Cancel", "Push"], cx,
+    fn fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transfer(&["fetch", "--all", "--prune"], "Fetching…", window, cx);
+    }
+
+    /// Fast-forwards when possible. Diverged branches are reconciled only after confirmation.
+    fn pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else {
+            return;
+        };
+        let pull = |app: &mut Self, mode: &str, window: &mut Window, cx: &mut Context<Self>| {
+            app.transfer(&["pull", mode, "--no-edit"], "Pulling commits…", window, cx);
+        };
+        if repo.ahead == 0 || repo.behind == 0 {
+            return pull(self, "--ff-only", window, cx);
+        }
+        let message = format!("Pull {} into {}?", repo.upstream, repo.branch);
+        let detail = format!(
+            "Your branch and {} have each moved on. Git will combine them by merging, or by rebasing if this repository is configured to. You have {} local and {} remote commits.",
+            repo.upstream, repo.ahead, repo.behind
         );
-        cx.spawn_in(window, async move |view, cx| {
-            if let Ok(1) = choice.await {
-                let _ = view.update_in(cx, |app, window, cx| {
-                    if app.root() == expected {
-                        app.mutate("Pushing branch…", window, cx, git::push_current);
+        self.ask(
+            &message,
+            &detail,
+            "Pull",
+            window,
+            cx,
+            move |app, window, cx| pull(app, "--ff", window, cx),
+        );
+    }
+
+    fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(
+            "Push the current branch?",
+            "GitDesk will push only the current branch to its configured upstream, or to origin if it is unpublished.",
+            "Push",
+            window,
+            cx,
+            |app, window, cx| {
+                let progress = app.watch_progress(cx);
+                app.mutate("Pushing branch…", window, cx, move |root| {
+                    git::push_current(root, false, &progress)
+                })
+            },
+        );
+    }
+
+    fn force_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else {
+            return;
+        };
+        let message = format!("Force push {}?", repo.branch);
+        let detail = format!(
+            "This replaces {} with your branch and removes {} commits from it that you do not have. Git refuses if the remote changed since your last fetch.",
+            repo.upstream, repo.behind
+        );
+        self.ask(
+            &message,
+            &detail,
+            "Force push",
+            window,
+            cx,
+            |app, window, cx| {
+                let progress = app.watch_progress(cx);
+                app.mutate("Force pushing branch…", window, cx, move |root| {
+                    git::push_current(root, true, &progress)
+                })
+            },
+        );
+    }
+
+    /// Discards the working-tree changes of a row, or of the selection it belongs to.
+    fn discard_file(
+        &mut self,
+        file: &git::FileChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = self.group(file, false);
+        let (message, detail) = match files.as_slice() {
+            [file] if file.index == '?' => (
+                format!("Delete {}?", file.path),
+                "This new file is not in Git. It will be permanently deleted.",
+            ),
+            [file] => (
+                format!("Discard changes to {}?", file.path),
+                "Unstaged edits to this file will be permanently lost. Staged changes are kept.",
+            ),
+            files => (
+                format!("Discard changes to {} files?", files.len()),
+                "Unstaged edits to the selected files will be permanently lost, and selected new files will be deleted. Staged changes are kept.",
+            ),
+        };
+        self.ask(
+            &message,
+            detail,
+            "Discard",
+            window,
+            cx,
+            move |app, window, cx| {
+                app.mutate("Discarding changes…", window, cx, move |root| {
+                    git::discard(root, &files)
+                })
+            },
+        );
+    }
+
+    fn discard_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else {
+            return;
+        };
+        let files = &repo.files.entries;
+        let untracked = files.iter().filter(|file| file.index == '?').count();
+        let edited = files.iter().filter(|file| file.has_work()).count() - untracked;
+        let detail = format!(
+            "Unstaged edits to {edited} tracked files will be permanently lost and {untracked} new files will be permanently deleted. Staged changes are kept."
+        );
+        self.ask(
+            "Discard all unstaged changes?",
+            &detail,
+            "Discard all",
+            window,
+            cx,
+            move |app, window, cx| {
+                app.mutate("Discarding changes…", window, cx, move |root| {
+                    if edited > 0 {
+                        git::git(root, &["restore", "--worktree", "--", "."])?;
                     }
-                });
-            }
-        })
-        .detach();
+                    if untracked > 0 {
+                        git::git(root, &["clean", "-f", "-d"])?;
+                    }
+                    Ok(String::new())
+                })
+            },
+        );
+    }
+
+    fn save_recent(&self) -> git::Result<()> {
+        let value = self
+            .recent
+            .iter()
+            .filter_map(|p| p.to_str())
+            .filter(|p| !p.contains('\n'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        settings_write("repositories", &value)
+    }
+
+    fn remove_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.recent.retain(|recent| recent != path);
+        match self.save_recent() {
+            Ok(()) => self.report("Removed from the list. The folder is untouched.", false, cx),
+            Err(error) => self.report(error, true, cx),
+        }
+    }
+
+    fn check_updates(&mut self, announce: bool, cx: &mut Context<Self>) {
+        self.update = update::Status::Checking;
+        let work = cx.background_executor().spawn(async { update::check() });
+        self.update_task = Some(cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |app, cx| {
+                app.update = match result {
+                    Ok(Some(tag)) => {
+                        if announce && !app.busy {
+                            app.report(
+                                format!(
+                                    "GitDesk {tag} is available. Get it from Settings → Updates."
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
+                        update::Status::Available(tag)
+                    }
+                    Ok(None) => update::Status::Current,
+                    Err(error) => update::Status::Failed(error),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn install_update(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!("Install GitDesk {tag}?");
+        self.ask(
+            &message,
+            "GitDesk will download the installer, verify it, and close so the update can be installed. Unsaved commit messages are lost.",
+            "Install",
+            window,
+            cx,
+            move |app, window, cx| {
+                app.job(
+                    "Downloading update…",
+                    window,
+                    cx,
+                    move || update::install(&tag),
+                    |_, (), _, cx| cx.quit(),
+                );
+            },
+        );
+    }
+
+    /// Keeps the selected row when the refreshed status still has it.
+    fn reselect(&mut self, snapshot: &git::Snapshot) {
+        self.current_file = self.current_file.take().and_then(|(file, staged)| {
+            snapshot
+                .files
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.path == file.path
+                        && if staged {
+                            entry.has_staged()
+                        } else {
+                            entry.has_work()
+                        }
+                })
+                .map(|entry| (entry.clone(), staged))
+        });
+    }
+
+    /// Reloads status and the open diff without blocking the window, as when returning from
+    /// an editor. The result is dropped if any job started in the meantime.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        if self.busy || self.form.is_some() || self.sync_task.is_some() {
+            return;
+        }
+        let generation = self.generation;
+        let whitespace = self.whitespace;
+        let selected = self
+            .current_file
+            .clone()
+            .filter(|_| self.page == Page::Changes);
+        let work = cx.background_executor().spawn(async move {
+            let snapshot = git::snapshot(&root)?;
+            let diff = selected.and_then(|(file, staged)| {
+                let file = snapshot.files.entries.iter().find(|entry| {
+                    entry.path == file.path
+                        && !entry.has_conflict()
+                        && if staged {
+                            entry.has_staged()
+                        } else {
+                            entry.has_work()
+                        }
+                })?;
+                git::diff(&root, file, staged, whitespace).ok()
+            });
+            Ok::<_, String>((snapshot, diff))
+        });
+        self.sync_task = Some(cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |app, cx| {
+                app.sync_task = None;
+                let Ok((snapshot, diff)) = result else {
+                    return;
+                };
+                if app.busy
+                    || app.generation != generation
+                    || app.form.is_some()
+                    || app.root().as_ref() != Some(&snapshot.root)
+                {
+                    return;
+                }
+                let had_selection = app.current_file.is_some();
+                app.reselect(&snapshot);
+                match (&app.current_file, diff) {
+                    (Some((file, _)), Some(diff)) if *diff.text != *app.details.text => {
+                        app.details = Details::new(file.path.clone(), diff);
+                    }
+                    (None, _) if had_selection => app.details = Details::default(),
+                    _ => {}
+                }
+                app.replace_snapshot(snapshot, cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn inspect<T: Into<git::Preview> + Send + 'static>(
@@ -917,8 +1532,12 @@ impl GitDesk {
     }
 
     fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
-        self.field
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        // A token is typed as a password is: hidden.
+        let secret = matches!(form, Form::Token);
+        self.field.update(cx, |input, cx| {
+            input.set_masked(secret, window, cx);
+            input.set_value("", window, cx)
+        });
         self.field2
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.clone_source = CloneSource::Url;
@@ -932,7 +1551,11 @@ impl GitDesk {
     }
 
     fn dismiss_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.form = None;
+        if matches!(self.form.take(), Some(Form::Token)) {
+            // A token that was typed but not used does not stay behind in the field.
+            self.field
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         if let Some(handle) = self.form_launcher.take() {
             handle.focus(window);
         }
@@ -987,11 +1610,17 @@ impl GitDesk {
             return;
         }
         let root = self.root().unwrap_or_else(std::env::temp_dir);
+        let session = self.session();
         self.job(
             "Loading repositories…",
             window,
             cx,
             move || {
+                // github.com is listed with the app's own sign-in. An Enterprise host is
+                // still reached through GitHub CLI, which holds the sign-in for it.
+                if host == "github.com" {
+                    return github::repositories(&session.ok_or(github::SIGNED_OUT)?);
+                }
                 let text = git::run(
                     "gh",
                     &root,
@@ -1042,31 +1671,38 @@ impl GitDesk {
                 move || git::new_repo(Path::new(&b), &a).and_then(|path| git::snapshot(&path)),
                 Self::use_repo,
             ),
-            Form::Clone => self.job(
-                "Cloning repository…",
-                window,
-                cx,
-                move || {
-                    if !(a.starts_with("https://")
-                        || a.starts_with("ssh://")
-                        || a.starts_with("git@"))
-                    {
-                        return Err("Enter an HTTPS or SSH repository URL.".into());
-                    }
-                    let destination = Path::new(&b);
-                    if !destination.is_absolute() || destination.exists() {
-                        return Err("Choose a new absolute destination path.".into());
-                    }
-                    let parent = destination
-                        .parent()
-                        .ok_or("Destination has no parent folder.")?;
-                    git::git(parent, &["clone", "--", &a, &b])?;
-                    git::snapshot(destination)
-                },
-                Self::use_repo,
-            ),
-            Form::NewBranch => self.command(
-                vec!["switch".into(), "-c".into(), a],
+            Form::Clone => {
+                let progress = self.watch_progress(cx);
+                self.job(
+                    "Cloning repository…",
+                    window,
+                    cx,
+                    move || {
+                        if !(a.starts_with("https://")
+                            || a.starts_with("ssh://")
+                            || a.starts_with("git@"))
+                        {
+                            return Err("Enter an HTTPS or SSH repository URL.".into());
+                        }
+                        let destination = Path::new(&b);
+                        if !destination.is_absolute() || destination.exists() {
+                            return Err("Choose a new absolute destination path.".into());
+                        }
+                        let parent = destination
+                            .parent()
+                            .ok_or("Destination has no parent folder.")?;
+                        let clone = ["clone", "--progress", "--", &a, &b];
+                        git::transfer(parent, &clone, &progress)?;
+                        git::snapshot(destination)
+                    },
+                    Self::use_repo,
+                )
+            }
+            Form::NewBranch(start) => self.command(
+                ["switch".into(), "-c".into(), a]
+                    .into_iter()
+                    .chain(start)
+                    .collect(),
                 "Creating branch…",
                 window,
                 cx,
@@ -1102,6 +1738,16 @@ impl GitDesk {
                 git::git(path, &["config", "--local", "user.name", &a])?;
                 git::git(path, &["config", "--local", "user.email", &b])
             }),
+            Form::Token => {
+                let directory = std::env::temp_dir();
+                self.job(
+                    "Checking the token with GitHub…",
+                    window,
+                    cx,
+                    move || github::sign_in_with_token(&directory, &a),
+                    Self::signed_in,
+                );
+            }
         }
     }
 
@@ -1170,6 +1816,90 @@ impl GitDesk {
     }
 }
 
+actions!(
+    gitdesk,
+    [
+        ShowChanges,
+        ShowHistory,
+        ShowRepositories,
+        ShowBranches,
+        ShowSettings,
+        CreateBranch,
+        CreatePullRequest,
+        FetchRemote,
+        PullCommits,
+        PushCommits,
+        OpenEditor,
+        OpenTerminal,
+        ShowInFileManager,
+        ViewOnGitHub
+    ]
+);
+
+/// Binds a window-wide shortcut. Text fields keep their own meaning for the same keys.
+fn shortcut<A: Action>(
+    cx: &mut App,
+    keys: &str,
+    action: A,
+    window: AnyWindowHandle,
+    view: &WeakEntity<GitDesk>,
+    needs_repository: bool,
+    run: fn(&mut GitDesk, &mut Window, &mut Context<GitDesk>),
+) {
+    cx.bind_keys([KeyBinding::new(keys, action, None)]);
+    let view = view.clone();
+    cx.on_action(move |_: &A, cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |app, cx| {
+                if app.repo.is_some() || !needs_repository {
+                    run(app, window, cx);
+                }
+            });
+        });
+    });
+}
+
+fn shortcuts(cx: &mut App, window: AnyWindowHandle, view: &WeakEntity<GitDesk>) {
+    shortcut(cx, "secondary-1", ShowChanges, window, view, true, |app, w, cx| {
+        app.navigate(Page::Changes, w, cx)
+    });
+    shortcut(cx, "secondary-2", ShowHistory, window, view, true, |app, w, cx| {
+        app.navigate(Page::History, w, cx)
+    });
+    shortcut(cx, "secondary-b", ShowBranches, window, view, true, |app, w, cx| {
+        app.navigate(Page::Branches, w, cx)
+    });
+    shortcut(cx, "secondary-t", ShowRepositories, window, view, false, |app, w, cx| {
+        app.navigate(Page::Repositories, w, cx)
+    });
+    shortcut(cx, "secondary-,", ShowSettings, window, view, false, |app, w, cx| {
+        app.navigate(Page::Settings, w, cx)
+    });
+    shortcut(cx, "secondary-shift-n", CreateBranch, window, view, true, |app, w, cx| {
+        app.open_form(Form::NewBranch(None), w, cx)
+    });
+    shortcut(cx, "secondary-r", CreatePullRequest, window, view, true, |app, _, cx| {
+        app.create_pull_request(cx)
+    });
+    shortcut(cx, "secondary-shift-t", FetchRemote, window, view, true, GitDesk::fetch);
+    shortcut(cx, "secondary-shift-p", PullCommits, window, view, true, GitDesk::pull);
+    shortcut(cx, "secondary-p", PushCommits, window, view, true, GitDesk::push);
+    shortcut(cx, "secondary-shift-a", OpenEditor, window, view, true, |app, w, cx| {
+        if let Some(root) = app.root() {
+            app.launch_editor(None, root, w, cx);
+        }
+    });
+    shortcut(cx, "secondary-`", OpenTerminal, window, view, true, |app, w, cx| {
+        app.open_terminal(w, cx)
+    });
+    shortcut(cx, "secondary-shift-f", ShowInFileManager, window, view, true, |app, w, cx| {
+        app.reveal(None, w, cx)
+    });
+    shortcut(cx, "secondary-shift-g", ViewOnGitHub, window, view, true, |app, _, cx| {
+        app.view_on_github("", cx)
+    });
+}
+
 fn main() {
     const APP_ID: &str = "io.github.Jarvis095.GitDesk";
     #[cfg(windows)]
@@ -1181,10 +1911,21 @@ fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     Application::new().run(move |cx| {
         cx.text_system()
-            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                "../assets/InstrumentSans.ttf"
-            ))])
-            .expect("Could not load the bundled Instrument Sans font");
+            .add_fonts(
+                [
+                    &include_bytes!("../assets/fonts/Barlow-Regular.ttf")[..],
+                    include_bytes!("../assets/fonts/Barlow-Medium.ttf"),
+                    include_bytes!("../assets/fonts/Barlow-SemiBold.ttf"),
+                    include_bytes!("../assets/fonts/Barlow-Bold.ttf"),
+                    include_bytes!("../assets/fonts/BarlowCondensed-SemiBold.ttf"),
+                    include_bytes!("../assets/fonts/BarlowCondensed-Bold.ttf"),
+                    include_bytes!("../assets/fonts/ChivoMono-Regular.ttf"),
+                    include_bytes!("../assets/fonts/ChivoMono-Bold.ttf"),
+                ]
+                .map(std::borrow::Cow::Borrowed)
+                .into(),
+            )
+            .expect("Could not load the bundled fonts");
         gpui_component::init(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -1213,8 +1954,10 @@ fn main() {
                 if let Some(path) = path {
                     app.open(path, window, cx);
                 }
+                app.check_updates(true, cx);
                 app
             });
+            shortcuts(cx, window.window_handle(), &view.downgrade());
             #[cfg(windows)]
             window.activate_window();
             cx.new(|cx| Root::new(view, window, cx))

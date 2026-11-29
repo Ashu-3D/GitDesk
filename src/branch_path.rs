@@ -1,4 +1,7 @@
-use crate::{controls::readable, git::Commit};
+use crate::{
+    controls::{OneLine, readable},
+    git::Commit,
+};
 use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
 
@@ -27,12 +30,9 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
     let commits = &commits[..commits.len().min(if compact { 3 } else { 5 })];
     let ink = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
-    let head = rgb(if cx.theme().is_dark() {
-        0xdaed76
-    } else {
-        0x48620d
-    });
-    let side = cx.theme().ring;
+    // This branch is drawn in the ink; a side branch that merged in is the quieter line.
+    let head = ink;
+    let side = muted;
     let title = div()
         .flex()
         .flex_col()
@@ -46,7 +46,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
         )
         .child(
             div()
-                .truncate()
+                .one_line()
                 .text_size(px(12.))
                 .text_color(muted)
                 .child(readable("branch-path-name", branch.to_owned())),
@@ -57,7 +57,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
         .gap_3()
         .px_3()
         .py_1()
-        .rounded(px(7.))
+        .rounded(px(3.))
         .bg(cx.theme().secondary)
         .text_color(ink)
         .child(title);
@@ -98,7 +98,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
                     w.paint_path(
                         path,
                         if lanes[parent] && lanes[child] {
-                            head.into()
+                            head
                         } else {
                             side
                         },
@@ -120,7 +120,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
                     .collect::<Vec<_>>();
                 p.add_polygon(&circle, true);
                 if let Ok(path) = p.build() {
-                    w.paint_path(path, if lanes[i] { head.into() } else { side });
+                    w.paint_path(path, if lanes[i] { head } else { side });
                 }
             }
         },
@@ -139,7 +139,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .one_line()
                 .text_center()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(px(11.))
