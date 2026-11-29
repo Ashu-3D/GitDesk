@@ -99,11 +99,27 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 - Right-click a changed file, or choose **File actions**, to include or exclude it, discard its changes, add it to `.gitignore`, copy its path, or open it.
 - Amend the last commit and add a co-author from **More options**.
 - **Show blame**, in **File actions**, lists the date, commit and author of every line of a file.
+
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/blame-light.png">
+    <img src="docs/blame-dark.png" alt="GitDesk blame view: each line of a file with its date, commit and author">
+  </picture>
+
 - GitDesk backs up your tracked files before every discard. **Restore last discarded changes**, in **Repository actions**, brings the latest backup back. New files that Git was not tracking yet are not in the backup.
 - Resolve merge conflicts with both sides shown next to each other, then mark the file resolved and continue or abort the merge.
 - GitDesk reloads the changed files when you return to its window.
 
 ### History and branches
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/history-light.png">
+  <img src="docs/history-dark.png" alt="GitDesk History page: the commit list with pushed and unpushed commits, the branch path above the selected commit, and its diff">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/branches-light.png">
+  <img src="docs/branches-dark.png" alt="GitDesk Branches page: local and remote branches, two worktrees and two stashes in one list">
+</picture>
 
 - Browse commit history with an optional branch graph, and inspect each commit’s files and diff.
 - Create a branch or tag from any commit, revert a commit, or undo the latest one.
