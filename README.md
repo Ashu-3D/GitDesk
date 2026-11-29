@@ -45,7 +45,7 @@ GitDesk also uses the same Git credentials as fetch, pull and push for its GitHu
 | New repositories | Every `.gitignore` template and license that GitHub offers, and a first commit made for you | A README, seven `.gitignore` starters and the MIT, Apache 2.0 and GNU GPL 3.0 licenses, left for you to commit |
 | Opening from elsewhere | Links and the `github` command reach the window that is already open | Each link and each `gitdesk` command opens a new window |
 | Installers | Code-signed and notarized | Not code-signed yet, so Windows and macOS warn the first time you open them |
-| Track record | Years of releases and a large user base | A young project on its 0.3 release |
+| Track record | Years of releases and a large user base | A young project on its 1.0 release |
 
 Both apps offer:
 
