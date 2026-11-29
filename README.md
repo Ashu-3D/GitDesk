@@ -7,7 +7,7 @@ A fast, native Git client for Windows, macOS and Linux, written in Rust with Zed
   <img src="docs/changes-dark.png" alt="GitDesk showing a numbered list of changed files beside a split diff, with the commit summary below the list">
 </picture>
 
-- [Why GitDesk](#why-gitdesk)
+- [GitDesk and GitHub Desktop](#gitdesk-and-github-desktop)
 - [Install](#install)
 - [Getting started](#getting-started)
 - [Features](#features)
@@ -17,21 +17,36 @@ A fast, native Git client for Windows, macOS and Linux, written in Rust with Zed
 - [Contact](#contact)
 - [License](#license)
 
-## Why GitDesk
+## GitDesk and GitHub Desktop
 
-GitHub Desktop is a mature, widely used app, and GitDesk follows its layout on purpose. These are the places where GitDesk goes further:
+GitHub Desktop is a mature, widely used app, and GitDesk follows its layout on purpose. This is how the two compare, checked against GitHub Desktop’s documentation in November 2026.
+
+### Where GitDesk goes further
 
 | | GitDesk | GitHub Desktop |
 | --- | --- | --- |
 | How it is built | Native Rust app drawn on the GPU by GPUI | Electron app that bundles Chromium |
-| Linux | Official `.deb`, `.rpm` and Arch Linux packages for x86-64 and ARM64 | No official Linux release |
-| Stashes | Any number of stashes, each listed, applied or dropped on its own | One stash per branch |
-| Worktrees | Create a worktree for a new branch and switch between worktrees | Not available |
+| Platforms | Windows, macOS and Linux, each for x86-64 and ARM64 | Windows and macOS; no official Linux release |
+| Stashes | Any number of stashes, each listed, applied or dropped on its own | One set of stashed changes at a time |
 | History | Optional branch graph beside the commit list | Commit list only |
 | Changed files | Numbered rows with added and removed line counts for every file | File names only |
+| Blame | **Show blame** lists the date, commit and author of every line of a file | Not available |
+| Bisect | A guided search for the commit that broke something, answered with **Works here** and **Broken here** | Not available |
 | Release integrity | Installers and checksums signed with Sigstore attestations, checked by the built-in updater | Code-signed installers |
 
 GitDesk also uses the same Git credentials as fetch, pull and push for its GitHub sign-in, so there is one account to manage, and the GitHub CLI is not required.
+
+### Where GitHub Desktop is ahead
+
+| | GitHub Desktop | GitDesk |
+| --- | --- | --- |
+| Worktrees | Create, switch between, rename and delete worktrees | Create a worktree for a new branch and open any worktree |
+| Rewriting history | Squash and reorder commits in the history list | Squash only when merging a branch |
+| Diffs | Syntax highlighting, and previews of changed images | Text diffs with the changed words marked; no syntax colors or image previews |
+| Copilot | Writes commit messages and suggests merge conflict resolutions | No AI features |
+| Track record | Years of releases and a large user base | A young project on its 0.3 release |
+
+Both apps offer split and unified diffs, staging of single lines, amend, undo, revert, cherry-pick, reset to a commit, co-authors, pull request lists with checks, and GitHub Enterprise repositories.
 
 ## Install
 
@@ -71,7 +86,7 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 
 1. Choose **Open a folder** and select a Git working tree, or choose **Clone repository** to clone from your GitHub account, a GitHub Enterprise host, or any URL.
 2. Open **Changes**. Select a file to see its diff. Check its box to stage it, or select lines in a tracked text file to stage a smaller change.
-3. Enter a commit summary and choose **Commit** to the current branch. Use **Push** in the top bar when you’re ready.
+3. Enter a commit summary and choose **Commit** to the current branch. The icon rail on the left switches between Repositories, Changes, History, Branches, Pull requests and Settings. Use **Push** in the top bar when you’re ready.
 
 ## Features
 
@@ -83,6 +98,8 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 - Select several changed files to act on them together. <kbd>Ctrl</kbd>-click (<kbd>Cmd</kbd>-click on macOS) adds or removes one file, and <kbd>Shift</kbd>-click selects every file from the open one to the one you click. A selected file’s checkbox, **Include**, **Exclude**, and **Discard** then apply to the whole selection.
 - Right-click a changed file, or choose **File actions**, to include or exclude it, discard its changes, add it to `.gitignore`, copy its path, or open it.
 - Amend the last commit and add a co-author from **More options**.
+- **Show blame**, in **File actions**, lists the date, commit and author of every line of a file.
+- GitDesk backs up your tracked files before every discard. **Restore last discarded changes**, in **Repository actions**, brings the latest backup back. New files that Git was not tracking yet are not in the backup.
 - Resolve merge conflicts with both sides shown next to each other, then mark the file resolved and continue or abort the merge.
 - GitDesk reloads the changed files when you return to its window.
 
@@ -90,6 +107,7 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 
 - Browse commit history with an optional branch graph, and inspect each commit’s files and diff.
 - Create a branch or tag from any commit, revert a commit, or undo the latest one.
+- Find the commit that broke something with **Find what broke (bisect)** in **Commit actions**. Start from a commit that is broken, click the last commit that worked, then answer **Works here** or **Broken here** for each commit GitDesk checks out until it names the culprit. Commit or stash your changes first.
 - Create, rename, merge, squash and merge, rebase and delete branches, including remote branches.
 - Save, apply and drop stashes, and create or open worktrees, from **Branches**.
 - **Force push** appears only after a rebase or amend leaves your branch diverged from its upstream.
@@ -127,7 +145,7 @@ Use <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd> on macOS.
 
 ## Updates
 
-GitDesk checks GitHub Releases with `curl` when it starts. When a newer release exists, the **Settings** tab reads **Settings • Update**.
+GitDesk checks GitHub Releases with `curl` when it starts. When a newer release exists, the **Settings** button at the foot of the icon rail is named **Settings • Update**.
 
 On Windows, open **Settings → Updates** and choose **Download and install**. GitDesk downloads the installer, checks it against the release’s `SHA256SUMS.txt`, installs it, and reopens. When the GitHub CLI is signed in, GitDesk also verifies the installer’s Sigstore signature and refuses an installer that fails. Without a signed-in GitHub CLI, the checksum is the only check, so the download is trusted as far as GitHub’s release page is.
 
@@ -151,4 +169,4 @@ Questions, ideas and bug reports are welcome on Discord: **stark.jarvis**. You c
 
 ## License
 
-GitDesk is available under the [MIT License](LICENSE). The bundled Barlow, Barlow Condensed and Chivo Mono fonts use the SIL Open Font License; each licence is in [assets/fonts](assets/fonts).
+GitDesk is available under the [MIT License](LICENSE). The bundled Archivo and Spline Sans Mono fonts use the SIL Open Font License; each licence is in [assets/fonts](assets/fonts). The rail icons are from [Lucide](https://lucide.dev) under the ISC License.
