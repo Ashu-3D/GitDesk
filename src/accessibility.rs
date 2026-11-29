@@ -133,11 +133,14 @@ pub fn button(
     disabled: bool,
     checked: Option<bool>,
     selected: Option<bool>,
+    row: bool,
     focus: FocusHandle,
     click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
 ) -> impl IntoElement {
     let role = if checked.is_some() {
         Role::CheckBox
+    } else if row {
+        Role::ListBoxOption
     } else if selected.is_some() {
         Role::Tab
     } else {
@@ -333,21 +336,28 @@ impl Element for Wrapped {
         }
         self.inner.paint(w, cx);
         if matches!(self.kind, Kind::Frame) {
-            let bridge = cx.global_mut::<Bridge>();
-            let mut nodes = std::mem::take(&mut bridge.nodes);
-            let children: Vec<_> = nodes.iter().skip(1).map(|(id, _)| *id).collect();
-            nodes[0].1.set_children(children);
-            let update = TreeUpdate {
-                nodes,
-                tree: Some(TreeInfo::new(ROOT)),
-                tree_id: TreeId::ROOT,
-                focus: bridge.focus,
-            };
-            if bridge.latest.replace(&update)
-                && let Some(adapter) = &mut bridge.adapter
-            {
-                adapter.update(update);
-            }
+            // An open menu is painted after everything else in the window, so the tree is
+            // sent once the whole frame is done, not when this element is.
+            cx.defer(|cx| {
+                let bridge = cx.global_mut::<Bridge>();
+                let mut nodes = std::mem::take(&mut bridge.nodes);
+                if nodes.is_empty() {
+                    return;
+                }
+                let children: Vec<_> = nodes.iter().skip(1).map(|(id, _)| *id).collect();
+                nodes[0].1.set_children(children);
+                let update = TreeUpdate {
+                    nodes,
+                    tree: Some(TreeInfo::new(ROOT)),
+                    tree_id: TreeId::ROOT,
+                    focus: bridge.focus,
+                };
+                if bridge.latest.replace(&update)
+                    && let Some(adapter) = &mut bridge.adapter
+                {
+                    adapter.update(update);
+                }
+            });
         }
     }
 }

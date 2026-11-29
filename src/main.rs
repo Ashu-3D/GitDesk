@@ -27,6 +27,15 @@ const REMOVED: [u32; 2] = [0xc2281b, 0xff8674];
 const ADDED_ROW: [u32; 2] = [0xe2f3e7, 0x12301d];
 const REMOVED_ROW: [u32; 2] = [0xfbe6e3, 0x3a1a17];
 
+/// The label bar is black in both themes: its ground in the light and the dark theme, its
+/// text, quiet text, rules and hover fill, and the hover fill of the white button on it.
+const BAR: [u32; 2] = [0x0a0a0a, 0x000000];
+const BAR_INK: u32 = 0xffffff;
+const BAR_QUIET: u32 = 0xa8a8a8;
+const BAR_LINE: u32 = 0x3a3a3a;
+const BAR_HOVER: u32 = 0x262626;
+const BAR_INK_HOVER: u32 = 0xdcdcd8;
+
 /// Body text at 100%. The views write every size relative to it.
 const BASE_TEXT: f32 = 14.;
 /// The text sizes Settings offers, in percent. 0 follows the operating system.
@@ -443,6 +452,11 @@ struct GitDesk {
     compact_split: bool,
     more_commit: bool,
     show_repo_actions: bool,
+    /// The File actions or Commit actions menu that is open, by its button's id.
+    menu: Option<&'static str>,
+    /// Focus of the open menu's list, and where focus goes back to when the menu closes.
+    menu_focus: FocusHandle,
+    menu_return: Option<FocusHandle>,
     show_graph: bool,
     show_history_files: bool,
     show_branch_tools: bool,
@@ -467,6 +481,28 @@ struct GitDesk {
 
 impl GitDesk {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let menu_focus = cx.focus_handle();
+        // Focus changes are reported while the frame is being drawn, when nothing can ask
+        // for another frame, so both of these act once the frame is done.
+        // Opened from the keyboard, a menu takes focus on its list; it goes on to the first
+        // action once the list is on screen.
+        cx.on_focus_in(&menu_focus, window, |_, window, cx| {
+            cx.defer_in(window, |app, window, cx| {
+                if app.menu_focus.is_focused(window) {
+                    views::step_focus(&app.menu_focus, false, window, cx);
+                }
+            });
+        })
+        .detach();
+        // Tabbing or clicking away from an open menu closes it.
+        cx.on_focus_out(&menu_focus, window, |_, _, window, cx| {
+            cx.defer_in(window, |app, window, cx| {
+                if !app.menu_focus.contains_focused(window, cx) {
+                    app.close_menu(window, cx);
+                }
+            });
+        })
+        .detach();
         let appearance = Appearance::from_value(&settings_read("appearance"));
         appearance.apply(window, cx);
         cx.observe_window_appearance(window, |app, window, cx| {
@@ -576,6 +612,9 @@ impl GitDesk {
             compact_split: false,
             more_commit: false,
             show_repo_actions: false,
+            menu: None,
+            menu_focus,
+            menu_return: None,
             show_graph: false,
             show_history_files: false,
             show_branch_tools: false,
@@ -803,6 +842,18 @@ impl GitDesk {
         cx.notify();
     }
 
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            // Closing from inside the menu hands focus back to the button that opened it.
+            if self.menu_focus.contains_focused(window, cx)
+                && let Some(trigger) = &self.menu_return
+            {
+                trigger.focus(window);
+            }
+            cx.notify();
+        }
+    }
+
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.page || self.busy {
             return;
@@ -812,6 +863,7 @@ impl GitDesk {
             self.commit_scroll = ScrollHandle::new();
         }
         self.show_repo_actions = false;
+        self.menu = None;
         if page == Page::Settings && self.settings_tab == SettingsTab::Accounts {
             self.refresh_accounts(cx);
         }

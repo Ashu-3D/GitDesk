@@ -1,6 +1,6 @@
 use super::*;
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, Size as ControlSize,
+    ActiveTheme, Disableable, Selectable, Sizable, Size as ControlSize,
     button::{Button as NativeButton, ButtonVariant, ButtonVariants},
     input::Input as NativeInput,
 };
@@ -16,6 +16,7 @@ pub struct Button {
     disabled: bool,
     checked: Option<bool>,
     selected: Option<bool>,
+    row: bool,
     click: Option<Click>,
 }
 
@@ -29,6 +30,7 @@ impl Button {
             disabled: false,
             checked: None,
             selected: None,
+            row: false,
             click: None,
         }
     }
@@ -40,9 +42,15 @@ impl Button {
         self.checked = Some(checked);
         self
     }
+    /// One of a set of views to switch between: a tab.
     pub fn selection(mut self, selected: bool) -> Self {
         self.selected = Some(selected);
         self
+    }
+    /// A row of a list that can be the selected one.
+    pub fn option(mut self, selected: bool) -> Self {
+        self.row = true;
+        self.selection(selected)
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.name = label.into();
@@ -85,6 +93,16 @@ impl Disableable for Button {
         self
     }
 }
+/// Lets the button open a popover, which shows its trigger as selected while open.
+impl Selectable for Button {
+    fn selected(mut self, selected: bool) -> Self {
+        self.inner = self.inner.selected(selected);
+        self
+    }
+    fn is_selected(&self) -> bool {
+        self.inner.is_selected()
+    }
+}
 impl Sizable for Button {
     fn with_size(mut self, size: impl Into<ControlSize>) -> Self {
         self.inner = self.inner.with_size(size);
@@ -125,6 +143,7 @@ impl RenderOnce for Button {
             self.disabled,
             self.checked,
             self.selected,
+            self.row,
             focus,
             self.click,
         )

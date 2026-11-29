@@ -1,9 +1,12 @@
 use super::*;
 use crate::controls::{Button, Input, KeyboardFocus, OneLine, readable};
+use std::rc::Rc;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::ButtonVariants,
-    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    popover::Popover,
+    input::{IndentInline, OutdentInline},
     scroll::{Scrollable, ScrollableElement, Scrollbar},
 };
 
@@ -230,20 +233,6 @@ fn segmented(cx: &App) -> Div {
         .overflow_hidden()
 }
 /// A bordered button that opens a menu.
-fn menu_button(id: &'static str, label: &'static str, cx: &App) -> gpui_component::button::Button {
-    gpui_component::button::Button::new(id)
-        .custom(outline_style(cx))
-        .h(px(34.))
-        .child(
-            row()
-                .gap_2()
-                .child(label)
-                .child(icons::glyph(
-                    icons::Glyph::Chevron,
-                    cx.theme().muted_foreground,
-                )),
-        )
-}
 fn checkbox(checked: bool, selected: bool, cx: &App) -> Div {
     let (ink, _) = row_inks(selected, cx);
     let paper = if selected {
@@ -298,26 +287,60 @@ fn line_counts(lines: git::LineCount, selected: bool, cx: &App) -> Div {
             )
         })
 }
-fn menu_item(
-    view: &WeakEntity<GitDesk>,
+/// One line of an action menu; `None` is a rule between groups.
+type MenuEntry = Option<(SharedString, Rc<dyn Fn(&mut GitDesk, &mut Window, &mut Context<GitDesk>)>)>;
+
+fn entry(
     label: impl Into<SharedString>,
     run: impl Fn(&mut GitDesk, &mut Window, &mut Context<GitDesk>) + 'static,
-) -> PopupMenuItem {
-    let view = view.clone();
-    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-        let _ = view.update(cx, |app, cx| run(app, window, cx));
-    })
+) -> MenuEntry {
+    Some((label.into(), Rc::new(run)))
 }
+
+/// The entries as a right-click menu.
+fn popup(mut menu: PopupMenu, view: &WeakEntity<GitDesk>, entries: Vec<MenuEntry>) -> PopupMenu {
+    for entry in entries {
+        menu = match entry {
+            Some((label, run)) => {
+                let view = view.clone();
+                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |app, cx| run(app, window, cx));
+                }))
+            }
+            None => menu.separator(),
+        };
+    }
+    menu
+}
+
+/// Moves focus to the next or previous stop inside `scope`, wrapping at its ends.
+pub fn step_focus(scope: &FocusHandle, back: bool, window: &mut Window, cx: &mut App) {
+    let mut first = None;
+    loop {
+        if back {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        let Some(focus) = window.focused(cx) else {
+            break;
+        };
+        if scope.contains_focused(window, cx) || first.as_ref() == Some(&focus) {
+            break;
+        }
+        first.get_or_insert(focus);
+    }
+}
+
 /// Actions for one row of the changed files list, shared by its right-click menu and the
 /// File actions button. `count` is how many selected rows the group actions cover.
 fn file_menu(
-    mut menu: PopupMenu,
-    view: &WeakEntity<GitDesk>,
     file: &git::FileChange,
     staged: bool,
     count: usize,
     editors: &[editors::Editor],
-) -> PopupMenu {
+) -> Vec<MenuEntry> {
+    let mut menu = Vec::new();
     let path = file.path.clone();
     if !file.has_conflict() {
         let label = match (staged, count) {
@@ -327,7 +350,7 @@ fn file_menu(
             (true, _) => format!("Exclude {count} selected files"),
         };
         let target = file.clone();
-        menu = menu.item(menu_item(view, label, move |app, w, cx| {
+        menu.push(entry(label, move |app, w, cx| {
             app.include(&target, staged, w, cx)
         }));
         if !staged {
@@ -337,11 +360,11 @@ fn file_menu(
                 format!("Discard {count} selected changes…")
             };
             let target = file.clone();
-            menu = menu.item(menu_item(view, label, move |app, w, cx| {
+            menu.push(entry(label, move |app, w, cx| {
                 app.discard_file(&target, w, cx)
             }));
         }
-        menu = menu.separator();
+        menu.push(None);
     }
     if file.index == '?' {
         let mut patterns = vec![("Ignore file".to_owned(), git::ignore_pattern(&path))];
@@ -352,18 +375,18 @@ fn file_menu(
             ));
         }
         for (label, pattern) in patterns {
-            menu = menu.item(menu_item(view, label, move |app, w, cx| {
+            menu.push(entry(label, move |app, w, cx| {
                 let pattern = pattern.clone();
                 app.mutate("Updating .gitignore…", w, cx, move |root| {
                     git::ignore(root, &pattern)
                 })
             }));
         }
-        menu = menu.separator();
+        menu.push(None);
     }
     for (label, absolute) in [("Copy file path", true), ("Copy relative path", false)] {
         let path = path.clone();
-        menu = menu.item(menu_item(view, label, move |app, _, cx| {
+        menu.push(entry(label, move |app, _, cx| {
             let Some(root) = app.root() else {
                 return;
             };
@@ -376,33 +399,29 @@ fn file_menu(
         }));
     }
     let reveal = path.clone();
-    menu = menu
-        .separator()
-        .item(menu_item(view, "Show in file manager", move |app, w, cx| {
-            app.reveal(Some(reveal.clone()), w, cx)
-        }));
+    menu.push(None);
+    menu.push(entry("Show in file manager", move |app, w, cx| {
+        app.reveal(Some(reveal.clone()), w, cx)
+    }));
     if file.work_tree == 'D' || file.index == 'D' {
         return menu;
     }
     for editor in editors {
         let label = format!("Open in {}", editor.name);
         let (editor, path) = (editor.path.clone(), path.clone());
-        menu = menu.item(menu_item(view, label, move |app, w, cx| {
+        menu.push(entry(label, move |app, w, cx| {
             if let Some(root) = app.root() {
                 app.launch_editor(Some(editor.clone()), root.join(&path), w, cx);
             }
         }));
     }
-    menu.item(menu_item(
-        view,
-        "Open with default program",
-        move |app, w, cx| {
-            let path = path.clone();
-            app.external("Opening file…", w, cx, move |root| {
-                open_local(&root.join(path))
-            });
-        },
-    ))
+    menu.push(entry("Open with default program", move |app, w, cx| {
+        let path = path.clone();
+        app.external("Opening file…", w, cx, move |root| {
+            open_local(&root.join(path))
+        });
+    }));
+    menu
 }
 /// The word, the letter and the colour of a change. Only new, deleted and conflicted files are
 /// coloured, so the common case stays quiet.
@@ -462,6 +481,93 @@ fn diff_colors(prefix: char, cx: &App) -> (Hsla, Hsla) {
 }
 
 impl GitDesk {
+    /// A button that opens a list of actions under it. The list is ordinary buttons, so the
+    /// keyboard and screen readers reach every action: Enter opens it on the first one, the
+    /// arrow keys move through it, and Escape or leaving it closes it.
+    fn menu(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        entries: impl FnOnce() -> Vec<MenuEntry>,
+    ) -> Popover {
+        let open = self.menu == Some(id) && !self.busy;
+        let trigger = Button::new(id)
+            .named(label)
+            .custom(outline_style(cx))
+            .h(px(34.))
+            .disabled(self.busy)
+            .child(row().gap_2().child(label).child(icons::glyph(
+                icons::Glyph::Chevron,
+                cx.theme().muted_foreground,
+            )))
+            .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
+                // The click has just focused this button.
+                app.menu_return = window.focused(cx);
+                // A pointer press has already opened or closed the menu by the time it clicks.
+                if !event.is_keyboard() {
+                    return;
+                }
+                if app.menu == Some(id) {
+                    app.close_menu(window, cx);
+                } else {
+                    app.menu = Some(id);
+                    app.menu_focus.focus(window);
+                    cx.notify();
+                }
+            }));
+        let scope = self.menu_focus.clone();
+        let mut list = column()
+            .id("menu-list")
+            .track_focus(&scope)
+            .on_key_down(move |event, window, cx| {
+                let back = match event.keystroke.key.as_str() {
+                    "down" => false,
+                    "up" => true,
+                    _ => return,
+                };
+                step_focus(&scope, back, window, cx);
+                cx.stop_propagation();
+            })
+            .min_w(px(220.))
+            .p_1()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().input)
+            .rounded(px(3.));
+        for (ix, entry) in (if open { entries() } else { Vec::new() }).into_iter().enumerate() {
+            let Some((label, run)) = entry else {
+                list = list.child(div().h(gpui::px(1.)).my_1().bg(cx.theme().border));
+                continue;
+            };
+            list = list.child(
+                self.action(format!("{id}-{ix}"), label, false, false, cx, move |app, w, cx| {
+                    app.close_menu(w, cx);
+                    run(app, w, cx);
+                })
+                .ghost()
+                .justify_start()
+                .w_full(),
+            );
+        }
+        let view = cx.weak_entity();
+        Popover::new(id)
+            .appearance(false)
+            .open(open)
+            .on_open_change(move |open, window, cx| {
+                let _ = view.update(cx, |app, cx| {
+                    if !*open {
+                        app.close_menu(window, cx);
+                    } else if !app.busy {
+                        app.menu = Some(id);
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(trigger)
+            .child(list)
+    }
+
     fn action(
         &self,
         button_id: impl Into<SharedString>,
@@ -512,7 +618,7 @@ impl GitDesk {
         Button::new(button_id)
             .named(label.clone())
             .tooltip(label.clone())
-            .selection(selected)
+            .option(selected)
             .custom(clear_style(selected, cx))
             .disabled(self.busy)
             .justify_start()
@@ -645,21 +751,13 @@ impl GitDesk {
     /// The label bar: where the work comes from, the branch that carries it, and where it goes.
     /// It is black in both themes.
     fn toolbar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        const INK: u32 = 0xffffff;
-        const QUIET: u32 = 0xa8a8a8;
-        const LINE: u32 = 0x3a3a3a;
-        const HOVER: u32 = 0x262626;
-        let ground = if cx.theme().is_dark() {
-            0x000000
-        } else {
-            0x0a0a0a
-        };
+        let ground = BAR[usize::from(cx.theme().is_dark())];
         // A control drawn on the bar. An inverted one is the white button the eye lands on.
         let on_bar = |inverted: bool, cx: &App| {
             let (fill, ink, hover) = if inverted {
-                (INK, 0x0a0a0a, 0xdcdcd8)
+                (BAR_INK, BAR[0], BAR_INK_HOVER)
             } else {
-                (ground, INK, HOVER)
+                (ground, BAR_INK, BAR_HOVER)
             };
             gpui_component::button::ButtonCustomVariant::new(cx)
                 .color(rgb(fill).into())
@@ -672,9 +770,9 @@ impl GitDesk {
             .h(px(68.))
             .flex_shrink_0()
             .bg(rgb(ground))
-            .text_color(rgb(INK))
+            .text_color(rgb(BAR_INK))
             .when(cx.theme().is_dark(), |bar| {
-                bar.border_b_1().border_color(rgb(LINE))
+                bar.border_b_1().border_color(rgb(BAR_LINE))
             })
             .child(
                 div()
@@ -719,7 +817,7 @@ impl GitDesk {
                         .text_size(px(11.))
                         .line_height(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(QUIET))
+                        .text_color(rgb(BAR_QUIET))
                         .child(label),
                 )
                 .child(
@@ -736,7 +834,7 @@ impl GitDesk {
                                 .child(value),
                         )
                         .when(opens, |r| {
-                            r.child(icons::glyph(icons::Glyph::Chevron, rgb(QUIET).into()))
+                            r.child(icons::glyph(icons::Glyph::Chevron, rgb(BAR_QUIET).into()))
                         }),
                 )
         };
@@ -761,13 +859,13 @@ impl GitDesk {
             ),
         ] {
             bar = bar
-                .child(div().w(px(1.)).flex_shrink_0().bg(rgb(LINE)))
+                .child(div().w(px(1.)).flex_shrink_0().bg(rgb(BAR_LINE)))
                 .child(
                     Button::new(format!("bar-{named}"))
                         .named(format!("{named}: {value}"))
                         .selection(self.page == page)
                         .custom(on_bar(false, cx))
-                        .when(self.page == page, |b| b.bg(rgb(HOVER)))
+                        .when(self.page == page, |b| b.bg(rgb(BAR_HOVER)))
                         .disabled(self.busy)
                         .h(px(68.))
                         .min_w(px(if compact { 130. } else { 200. }))
@@ -781,7 +879,7 @@ impl GitDesk {
         }
         let has_remote =
             repo.origin.is_some() || !repo.upstream.is_empty() || !repo.remote.is_empty();
-        bar = bar.child(div().w(px(1.)).flex_shrink_0().bg(rgb(LINE)));
+        bar = bar.child(div().w(px(1.)).flex_shrink_0().bg(rgb(BAR_LINE)));
         if !compact {
             let remote = if !repo.upstream.is_empty() {
                 repo.upstream.clone()
@@ -820,13 +918,13 @@ impl GitDesk {
             tools = tools.child(
                 Button::new("sync")
                     .named(label.clone())
-                    .custom(on_bar(waiting, cx).border(rgb(INK).into()))
+                    .custom(on_bar(waiting, cx).border(rgb(BAR_INK).into()))
                     .disabled(self.busy)
                     .h(px(36.))
                     .px_3()
                     .child(icons::glyph(
                         icon,
-                        rgb(if waiting { 0x0a0a0a } else { INK }).into(),
+                        rgb(if waiting { BAR[0] } else { BAR_INK }).into(),
                     ))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                     .on_click(cx.listener(move |app, _, w, cx| match icon {
@@ -848,7 +946,7 @@ impl GitDesk {
                 } else {
                     "Repository actions"
                 })
-                .child(icons::glyph(icons::Glyph::Chevron, rgb(QUIET).into()))
+                .child(icons::glyph(icons::Glyph::Chevron, rgb(BAR_QUIET).into()))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.show_repo_actions = !app.show_repo_actions;
                     cx.notify();
@@ -1354,7 +1452,11 @@ impl GitDesk {
                     },
                 )
                 .tooltip(location.clone())
-                .named(format!("{label} in {name}"));
+                .named(if label == "Open" {
+                    format!("Open {name}")
+                } else {
+                    format!("{label} in {name}")
+                });
             let listed = path.clone();
             let remove = self
                 .action(
@@ -1567,6 +1669,7 @@ impl GitDesk {
             } else {
                 format!("{}, {status}", file.path)
             })
+            .option(is_selected)
             .disabled(self.busy)
             .custom(clear())
             .justify_start()
@@ -1649,7 +1752,7 @@ impl GitDesk {
             .id(("file-row", index * 2 + usize::from(staged)))
             .w_full()
             .child(content.context_menu(move |menu, _, _| {
-                file_menu(menu, &view, &target, staged, count, &editors)
+                popup(menu, &view, file_menu(&target, staged, count, &editors))
             }))
     }
 
@@ -1820,10 +1923,23 @@ impl GitDesk {
                             .disabled(self.busy),
                     )
                     .when(expanded || !short, |panel| {
+                        // A multi-line field takes Tab as an indent, which left no way out
+                        // of this one by keyboard. A commit message has no use for the indent.
                         panel.child(
-                            Input::new(&self.description, "Description")
-                                .h(px(if expanded { 76. } else { 54. }))
-                                .disabled(self.busy),
+                            div()
+                                .capture_action(|_: &IndentInline, window, cx| {
+                                    window.focus_next();
+                                    cx.stop_propagation();
+                                })
+                                .capture_action(|_: &OutdentInline, window, cx| {
+                                    window.focus_prev();
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Input::new(&self.description, "Description")
+                                        .h(px(if expanded { 76. } else { 54. }))
+                                        .disabled(self.busy),
+                                ),
                         )
                     })
                     .when(expanded, |panel| {
@@ -2344,17 +2460,10 @@ impl GitDesk {
                     .ghost(),
                 )
             })
-            .child({
-                let view = cx.weak_entity();
-                let target = file.clone();
-                let editors = self.editors.clone();
+            .child(self.menu("file-actions", "File actions", cx, || {
                 let count = self.group_size(&file.path, staged);
-                menu_button("file-actions", "File actions", cx)
-                    .disabled(self.busy)
-                    .dropdown_menu(move |menu, _, _| {
-                        file_menu(menu, &view, &target, staged, count, &editors)
-                    })
-            });
+                file_menu(&file, staged, count, &self.editors)
+            }));
         if self.details.title.is_empty() {
             toolbar = toolbar.child(self.action("load-diff", "Load diff", false, false, cx, {
                 let file = file.clone();
@@ -2741,13 +2850,17 @@ impl GitDesk {
                         .w(px(24.))
                         .h(px(CODE_ROW))
                         .disabled(self.busy)
-                        .tooltip(format!(
-                            "Stage line {}",
-                            index.lines[i]
-                                .new
-                                .or(index.lines[i].old)
-                                .unwrap_or_default()
-                        ))
+                        .tooltip(if line.starts_with('-') {
+                            format!(
+                                "Stage removed line {}",
+                                index.lines[i].old.unwrap_or_default()
+                            )
+                        } else {
+                            format!(
+                                "Stage added line {}",
+                                index.lines[i].new.unwrap_or_default()
+                            )
+                        })
                         .child(
                             div()
                                 .size(px(12.))
@@ -2971,7 +3084,7 @@ impl GitDesk {
                     } else {
                         commit.subject.clone()
                     })
-                    .selection(active)
+                    .option(active)
                     .custom(list_style(active, cx))
                     .disabled(self.busy)
                     .justify_start()
@@ -3133,42 +3246,40 @@ impl GitDesk {
             .vertical_scrollbar(&self.history_scroll);
         let mut actions = row().gap_2();
         if let Some(sha) = &self.history_id {
-            let sha = sha.clone();
-            let view = cx.weak_entity();
-            let can_undo = repo.commits.first().is_some_and(|c| c.id == sha)
+            let can_undo = repo.commits.first().is_some_and(|c| c.id == *sha)
                 && (repo.upstream.is_empty() || repo.ahead > 0);
-            actions = actions.child(menu_button("commit-actions", "Commit actions", cx).disabled(self.busy)
-                .dropdown_menu(move |menu,_,_| {
-                    let copy = sha.clone();
-                    let tag = sha.clone();
-                    let mut menu = menu
-                        .item(PopupMenuItem::new("Copy commit SHA").on_click(move |_,_,cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                        .item(menu_item(&view, "Create tag", move |app, w, cx| {
-                            app.open_form(Form::NewTag(tag.clone()), w, cx)
-                        }))
-                        .item(menu_item(&view, "Create branch from commit", {
-                            let sha = sha.clone();
-                            move |app, w, cx| app.open_form(Form::NewBranch(Some(sha.clone())), w, cx)
-                        }))
-                        .item(menu_item(&view, "View on GitHub", {
-                            let sha = sha.clone();
-                            move |app, _, cx| app.view_on_github(&format!("/commit/{sha}"), cx)
-                        }));
-                    for (label,args,prompt) in [
-                        ("Checkout commit", words(&["switch","--detach",&sha]),"Check out this commit in detached HEAD?"),
-                        ("Cherry-pick", words(&["cherry-pick",&sha]),"Apply this commit to the current branch?"),
-                        ("Revert commit", words(&["revert","--no-edit",&sha]),"Create a new commit that reverts this commit?"),
-                        ("Reset to commit", words(&["reset","--mixed",&sha]),"Move the current branch to this commit and keep files in the working tree?"),
-                        ("Undo last commit", words(&["reset","--soft","HEAD^"]),"Undo the last commit and keep its changes staged?"),
-                    ] {
-                        if label == "Undo last commit" && !can_undo { continue; }
-                        let target = view.clone();
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_,w,cx| {
-                            let _ = target.update(cx,|app,cx| app.confirm(prompt,args.clone(),w,cx));
-                        }));
+            actions = actions.child(self.menu("commit-actions", "Commit actions", cx, || {
+                let (copy, tag, branch, github) = (sha.clone(), sha.clone(), sha.clone(), sha.clone());
+                let mut menu = vec![
+                    entry("Copy commit SHA", move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                    }),
+                    entry("Create tag", move |app, w, cx| {
+                        app.open_form(Form::NewTag(tag.clone()), w, cx)
+                    }),
+                    entry("Create branch from commit", move |app, w, cx| {
+                        app.open_form(Form::NewBranch(Some(branch.clone())), w, cx)
+                    }),
+                    entry("View on GitHub", move |app, _, cx| {
+                        app.view_on_github(&format!("/commit/{github}"), cx)
+                    }),
+                ];
+                for (label, args, prompt) in [
+                    ("Checkout commit", words(&["switch", "--detach", sha]), "Check out this commit in detached HEAD?"),
+                    ("Cherry-pick", words(&["cherry-pick", sha]), "Apply this commit to the current branch?"),
+                    ("Revert commit", words(&["revert", "--no-edit", sha]), "Create a new commit that reverts this commit?"),
+                    ("Reset to commit", words(&["reset", "--mixed", sha]), "Move the current branch to this commit and keep files in the working tree?"),
+                    ("Undo last commit", words(&["reset", "--soft", "HEAD^"]), "Undo the last commit and keep its changes staged?"),
+                ] {
+                    if label == "Undo last commit" && !can_undo {
+                        continue;
                     }
-                    menu
-                }));
+                    menu.push(entry(label, move |app, w, cx| {
+                        app.confirm(prompt, args.clone(), w, cx)
+                    }));
+                }
+                menu
+            }));
         }
 
         let mut detail = column().flex_1().min_w_0().min_h_0().overflow_hidden();
@@ -3955,7 +4066,7 @@ impl GitDesk {
                     .child(
                         Button::new(format!("pr-{}", pr.number))
                             .named(format!("#{} {}", pr.number, pr.title))
-                            .selection(selected)
+                            .option(selected)
                             .custom(list_style(selected, cx))
                             .w_full()
                             .h(px(52.))
@@ -5000,16 +5111,18 @@ impl Render for GitDesk {
                     .child(column().flex_1().min_h_0().overflow_hidden().child(page))
                     .child(footer),
             );
+        if self.show_repo_actions || self.menu.is_some() {
+            layout = layout.on_key_down(cx.listener(|app, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    app.show_repo_actions = false;
+                    app.close_menu(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }));
+        }
         if self.show_repo_actions {
-            layout = layout
-                .on_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" {
-                        app.show_repo_actions = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .child(self.repository_actions(cx));
+            layout = layout.child(self.repository_actions(cx));
         }
         if self.page == Page::Repositories
             && let Some(form) = self.form_view(cx)
@@ -5036,23 +5149,7 @@ impl Render for GitDesk {
                                     app.dismiss_form(w, cx);
                                 }
                                 "tab" => {
-                                    let mut first = None;
-                                    loop {
-                                        if event.keystroke.modifiers.shift {
-                                            w.focus_prev();
-                                        } else {
-                                            w.focus_next();
-                                        }
-                                        let Some(focus) = w.focused(cx) else {
-                                            break;
-                                        };
-                                        if scope.contains_focused(w, cx)
-                                            || first.as_ref() == Some(&focus)
-                                        {
-                                            break;
-                                        }
-                                        first.get_or_insert(focus);
-                                    }
+                                    step_focus(&scope, event.keystroke.modifiers.shift, w, cx);
                                 }
                                 _ => return,
                             }

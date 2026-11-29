@@ -445,6 +445,14 @@ fn display_remote(remote: &str) -> String {
 }
 
 pub fn snapshot(path: &Path) -> Result<Snapshot> {
+    // Git cannot start in a folder that is gone, and says so in the system's words.
+    if !path.is_dir() {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        return Err(format!(
+            "The folder {} no longer exists. Remove it from the list, or open another folder.",
+            name.to_string_lossy()
+        ));
+    }
     let output = git(path, &["rev-parse", "--show-toplevel"])?;
     let root = PathBuf::from(output.trim_end_matches(['\r', '\n']));
     let head = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
@@ -1024,6 +1032,13 @@ pub fn line_patch(file_header: &str, hunk: &str, index: usize) -> Option<String>
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+    #[test]
+    fn a_folder_that_is_gone_is_named_in_plain_words() {
+        let gone = std::env::temp_dir().join(format!("gitdesk-gone-{}", std::process::id()));
+        let error = snapshot(&gone).err().expect("no folder, no repository");
+        assert!(error.starts_with("The folder gitdesk-gone-"), "{error}");
+        assert!(error.contains("no longer exists"), "{error}");
+    }
     #[test]
     fn a_conflicted_file_is_counted_whole_and_kept_only_in_part() {
         // Look-alikes in ordinary text are not markers.
