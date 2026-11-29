@@ -1754,7 +1754,8 @@ impl GitDesk {
             }))
     }
 
-    fn changes(&self, repo: &git::Snapshot, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Div {
+    fn changes(&self, repo: &git::Snapshot, window: &Window, cx: &mut Context<Self>) -> Div {
+        let viewport = window.viewport_size();
         let staged_count = repo.files.staged_count;
         let count = repo.files.visible().len();
         let has_work = repo.files.entries.iter().any(|file| file.has_work());
@@ -2082,7 +2083,7 @@ impl GitDesk {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(self.change_details(repo, narrow, cx)),
+                .child(self.change_details(repo, narrow, window, cx)),
         )
     }
 
@@ -2294,7 +2295,13 @@ impl GitDesk {
         div()
     }
 
-    fn change_details(&self, repo: &git::Snapshot, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn change_details(
+        &self,
+        repo: &git::Snapshot,
+        narrow: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some((file, staged)) = &self.current_file else {
             if repo.files.entries.is_empty() {
                 return column()
@@ -2348,6 +2355,31 @@ impl GitDesk {
             .iter()
             .position(|entry| entry.path == file.path)
             .and_then(|index| repo.files.lines(git::FileRow { index, staged }));
+        // gpui reports the width of text that can truncate differently from one layout pass to
+        // the next, so a toolbar that wrapped on it was given the height of one row and drawn
+        // on two. The path is measured here and its width is handed to the layout as given.
+        let measure = |text: String| {
+            let run = TextRun {
+                len: text.len(),
+                font: Font {
+                    weight: FontWeight::SEMIBOLD,
+                    ..font(DISPLAY)
+                },
+                color: cx.theme().foreground,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let size = scaled(if narrow { 24. } else { 30. }, cx);
+            let line = window.text_system().shape_line(text.into(), size, &[run], None);
+            line.width.ceil()
+        };
+        let folder_width = if folder.is_empty() {
+            gpui::px(0.)
+        } else {
+            measure(format!("{folder}/"))
+        };
+        let title_width = folder_width + measure(filename.to_owned());
         let mut toolbar = row()
             .flex_wrap()
             .flex_shrink_0()
@@ -2360,6 +2392,7 @@ impl GitDesk {
                 row()
                     .gap_0()
                     .min_w_0()
+                    .flex_basis(title_width)
                     .font_family(DISPLAY)
                     .text_size(px(if narrow { 24. } else { 30. }))
                     .line_height(px(if narrow { 28. } else { 34. }))
@@ -2368,6 +2401,7 @@ impl GitDesk {
                         path.child(
                             div()
                                 .min_w_0()
+                                .flex_basis(folder_width)
                                 .one_line()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{folder}/")),
@@ -5017,7 +5051,7 @@ impl Render for GitDesk {
                 "Use Open repository to select a Git working tree.",
                 cx,
             ),
-            (Page::Changes, Some(repo)) => self.changes(repo, window.viewport_size(), cx),
+            (Page::Changes, Some(repo)) => self.changes(repo, window, cx),
             (Page::History, Some(repo)) => {
                 self.history(repo, window.viewport_size().width < scaled(990., cx), cx)
             }
