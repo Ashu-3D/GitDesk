@@ -1,4 +1,12 @@
-"""Build a native GitDesk installer on the host that built its executable."""
+"""Build a native GitDesk installer on the host that built its executable.
+
+Installers are signed when these are set, and left unsigned otherwise:
+  Windows: WINDOWS_CERTIFICATE (a .pfx file), WINDOWS_CERTIFICATE_PASSWORD, and SIGNTOOL when
+    signtool.exe is not on PATH. WINDOWS_TIMESTAMP_URL picks another timestamp server.
+  macOS: MACOS_SIGNING_IDENTITY (a Developer ID Application identity in the keychain),
+    MACOS_INSTALLER_IDENTITY (Developer ID Installer), and MACOS_NOTARY_PROFILE (a profile saved
+    with `xcrun notarytool store-credentials`) to notarize and staple the package.
+"""
 
 import json
 import os
@@ -44,6 +52,27 @@ def write_notices(metadata):
     return notices
 
 
+def sign_windows(path):
+    certificate = os.environ.get("WINDOWS_CERTIFICATE")
+    if not certificate:
+        return
+    tool = os.environ.get("SIGNTOOL") or shutil.which("signtool.exe")
+    if not tool:
+        raise RuntimeError("Set SIGNTOOL to signtool.exe from the Windows SDK to sign GitDesk.")
+    run(tool, "sign", "/f", certificate, "/p", os.environ.get("WINDOWS_CERTIFICATE_PASSWORD", ""),
+        "/fd", "SHA256", "/td", "SHA256",
+        "/tr", os.environ.get("WINDOWS_TIMESTAMP_URL", "http://timestamp.digicert.com"), path)
+
+
+# The gitdesk command on macOS: opens a folder, the current one by default, or a github.com
+# address in a new GitDesk window.
+MACOS_COMMAND = """#!/bin/sh
+target="${1:-.}"
+if [ -d "$target" ]; then target="$(cd "$target" && pwd)"; fi
+exec open -n -b %s --args "$target"
+""" % APP_ID
+
+
 def windows(binary, arch, version):
     compiler = shutil.which("ISCC.exe")
     if not compiler:
@@ -59,8 +88,10 @@ def windows(binary, arch, version):
     if not compiler:
         raise RuntimeError("Install Inno Setup 6 to build the Windows wizard.")
     install_arch = "arm64" if arch == "arm64" else "x64compatible"
+    sign_windows(binary)
     run(compiler, "/Qp", f"/DAppVersion={version}", f"/DAssetArch={arch}",
         f"/DInstallArch={install_arch}", f"/DBinaryPath={binary}", "packaging/windows.iss")
+    sign_windows(DIST / f"gitdesk-windows-{arch}-setup.exe")
 
 
 def macos(binary, arch, version, notices):
@@ -96,12 +127,37 @@ def macos(binary, arch, version, notices):
                 "CFBundleVersion": version,
                 "CFBundleShortVersionString": version,
                 "LSApplicationCategoryType": "public.app-category.developer-tools",
+                # github.com's Open with GitHub Desktop links; Settings makes GitDesk their app.
+                "CFBundleURLTypes": [{
+                    "CFBundleURLName": "GitHub Desktop links",
+                    "CFBundleURLSchemes": ["x-github-client"],
+                }],
                 "NSHighResolutionCapable": True,
             }, info)
-        run("codesign", "--force", "--sign", "-", app)
+        identity = os.environ.get("MACOS_SIGNING_IDENTITY")
+        if identity:
+            run("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", identity, app)
+        else:
+            run("codesign", "--force", "--sign", "-", app)
         run("codesign", "--verify", "--strict", app)
+        # The package's script puts the gitdesk command in /usr/local/bin.
+        scripts = work / "scripts"
+        scripts.mkdir()
+        (scripts / "postinstall").write_text(
+            "#!/bin/sh\nmkdir -p /usr/local/bin\ncat > /usr/local/bin/gitdesk <<'EOF'\n"
+            + MACOS_COMMAND + "EOF\nchmod 755 /usr/local/bin/gitdesk\n", encoding="utf-8")
+        (scripts / "postinstall").chmod(0o755)
+        component = work / "GitDesk.pkg"
+        run("pkgbuild", "--component", app, "--install-location", "/Applications",
+            "--scripts", scripts, "--identifier", APP_ID, "--version", version, component)
         package = DIST / f"gitdesk-macos-{arch}.pkg"
-        run("productbuild", "--component", app, "/Applications", package)
+        installer_identity = os.environ.get("MACOS_INSTALLER_IDENTITY")
+        signing = ["--sign", installer_identity] if installer_identity else []
+        run("productbuild", *signing, "--package", component, package)
+        notary = os.environ.get("MACOS_NOTARY_PROFILE")
+        if notary:
+            run("xcrun", "notarytool", "submit", package, "--keychain-profile", notary, "--wait")
+            run("xcrun", "stapler", "staple", package)
         expanded = work / "expanded"
         run("pkgutil", "--expand-full", package, expanded)
         installed = next(expanded.rglob("GitDesk.app/Contents/MacOS/gitdesk"))

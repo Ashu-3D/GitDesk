@@ -83,6 +83,8 @@ jobs:
           test "$(lipo -archs "$app/Contents/MacOS/gitdesk")" = "$(uname -m)"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = io.github.Jarvis095.GitDesk
           codesign --verify --strict "$app"
+          test -x /usr/local/bin/gitdesk
+          grep -F 'open -n -b io.github.Jarvis095.GitDesk' /usr/local/bin/gitdesk
       - name: Verify Linux package contents
         if: runner.os == 'Linux'
         run: |
@@ -113,8 +115,12 @@ jobs:
             if (!(Test-Path $link) -or $shell.CreateShortcut($link).TargetPath -ne [IO.Path]::GetFullPath($exe)) { throw "Invalid launcher: $link" }
           }
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash "target/$env:TARGET/release/gitdesk.exe").Hash) { throw 'Installed binary mismatch' }
+          $folder = [IO.Path]::GetFullPath("$env:LOCALAPPDATA/Programs/GitDesk")
+          $onPath = { ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $folder }
+          if (!(& $onPath)) { throw 'The gitdesk command is not on PATH' }
           $uninstall = Start-Process "$env:LOCALAPPDATA/Programs/GitDesk/unins000.exe" -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
           if ($uninstall.ExitCode -or (Test-Path "$programs/GitDesk.lnk")) { throw 'Uninstall failed' }
+          if (& $onPath) { throw 'Uninstall left GitDesk on PATH' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installers-${{ matrix.target }}

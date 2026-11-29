@@ -1,11 +1,13 @@
-//! Finds a newer GitDesk on GitHub Releases. On Windows it also verifies and runs the installer;
-//! other systems open the release page, because their install steps are not exercised here.
+//! Finds a newer GitDesk on GitHub Releases. On Windows and macOS it also verifies and runs the
+//! installer; Linux opens the release page, since its packages come from the system's tools.
 
 use crate::git::{self, Result};
 use std::{env::consts, fs, path::Path};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES: &str = "https://github.com/Jarvis095/GitDesk/releases";
+/// Whether this system installs updates from inside GitDesk.
+pub const INSTALLS: bool = cfg!(any(windows, target_os = "macos"));
 const REPOSITORY: &str = "Jarvis095/GitDesk";
 const CHECKSUMS: &str = "SHA256SUMS.txt";
 
@@ -88,10 +90,15 @@ fn digest(report: &str) -> Option<&str> {
 }
 
 fn sha256(directory: &Path, file: &str) -> Result<String> {
-    let output = git::process("certutil", directory)
-        .args(["-hashfile", file, "SHA256"])
+    let (program, args) = if cfg!(windows) {
+        ("certutil", ["-hashfile", file, "SHA256"])
+    } else {
+        ("shasum", ["-a", "256", file])
+    };
+    let output = git::process(program, directory)
+        .args(args)
         .output()
-        .map_err(|error| format!("Could not start certutil. {error}"))?;
+        .map_err(|error| format!("Could not start {program}. {error}"))?;
     // certutil words its report in the Windows display language and code page, so the text
     // around the digest is not always UTF-8.
     digest(&String::from_utf8_lossy(&output.stdout))
@@ -145,20 +152,70 @@ fn start_windows_setup(directory: &Path, installer: &Path) -> Result<()> {
     }
 }
 
-/// Downloads the Windows installer for `tag`, checks it against the release checksums and
-/// signature, and starts it. The caller must quit so setup can replace the running program.
+/// Installs the macOS package once the system has asked for an administrator's password, and
+/// reopens GitDesk after this copy has quit.
+/// shortcut: not run on a Mac from here, only type-checked; the release workflow installs the
+/// same package with `installer`, so a failure there shows up first.
+fn install_macos_package(package: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // The package's path goes in as an argument, so no quoting of it can go wrong.
+        let script = [
+            "on run argv",
+            "do shell script \"/usr/sbin/installer -pkg \" & quoted form of item 1 of argv & \" -target /\" with administrator privileges",
+            "end run",
+        ];
+        let mut command = git::process("osascript", package.parent().unwrap_or(Path::new("/")));
+        for line in script {
+            command.args(["-e", line]);
+        }
+        let output = command
+            .arg(package)
+            .output()
+            .map_err(|error| format!("Could not start osascript. {error}"))?;
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr);
+            // -128 is AppleScript's own number for a cancelled prompt.
+            return Err(if said.contains("-128") {
+                "The update was not installed, because the password prompt was cancelled.".into()
+            } else {
+                format!("The update was not installed. {}", said.trim())
+            });
+        }
+        let reopen = format!("sleep 2; open -b {}", crate::APP_ID);
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &reopen])
+            .spawn()
+            .map_err(|error| format!("GitDesk was updated. Open it again. {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = package;
+        Err("A macOS package cannot be installed on this system.".into())
+    }
+}
+
+/// Downloads the installer for `tag`, checks it against the release checksums and signature,
+/// and starts it. The caller must quit so the installer can replace the running program.
 pub fn install(tag: &str) -> Result<()> {
     let arch = match consts::ARCH {
         "x86_64" => "x86_64",
         "aarch64" => "arm64",
         other => return Err(format!("No GitDesk installer is published for {other}.")),
     };
+    let asset = if cfg!(windows) {
+        format!("gitdesk-windows-{arch}-setup.exe")
+    } else if cfg!(target_os = "macos") {
+        format!("gitdesk-macos-{arch}.pkg")
+    } else {
+        return Err("Install updates with your system's package manager.".into());
+    };
     let directory = crate::config_dir()
         .ok_or("No per-user directory is available for the download.")?
         .join("update");
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let asset = format!("gitdesk-windows-{arch}-setup.exe");
     for name in [CHECKSUMS, asset.as_str()] {
         curl(
             &directory,
@@ -186,7 +243,11 @@ pub fn install(tag: &str) -> Result<()> {
         let _ = fs::remove_file(&installer);
         return Err(error);
     }
-    start_windows_setup(&directory, &installer)
+    if cfg!(windows) {
+        start_windows_setup(&directory, &installer)
+    } else {
+        install_macos_package(&installer)
+    }
 }
 
 #[cfg(test)]

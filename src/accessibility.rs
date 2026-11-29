@@ -4,7 +4,7 @@
 mod adapter;
 
 use super::*;
-use accesskit::{
+use ::accesskit::{
     Action as AxAction, ActionData, ActionRequest, Node, NodeId, Rect, Role, TreeId, TreeInfo,
     TreeUpdate,
 };
@@ -118,7 +118,7 @@ impl Control {
         self.focus = Some(focus.clone());
         self.action = Some(Rc::new(move |request, w, cx| {
             if request.action == AxAction::Focus {
-                focus.focus(w);
+                focus.focus(w, cx);
             } else {
                 callback(request, w, cx);
             }
@@ -160,16 +160,37 @@ pub fn button(
         let f = focus.clone();
         control.enable(focus, move |r, w, cx| {
             if r.action == AxAction::Click {
-                f.focus(w);
+                f.focus(w, cx);
                 click(&ClickEvent::default(), w, cx);
             }
         });
     }
     Wrapped::new(child, Kind::Control(control))
 }
-pub fn input(
+/// What the bridge needs from a text field's state, whether it holds one line or several.
+pub trait Field: Focusable + Sized + 'static {
+    fn text(&self) -> SharedString;
+    fn replace(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>);
+}
+impl Field for InputState {
+    fn text(&self) -> SharedString {
+        self.value()
+    }
+    fn replace(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.set_value(text, w, cx);
+    }
+}
+impl Field for TextareaState {
+    fn text(&self) -> SharedString {
+        self.value()
+    }
+    fn replace(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.set_value(text, w, cx);
+    }
+}
+pub fn input<S: Field>(
     child: impl IntoElement,
-    state: Entity<InputState>,
+    state: Entity<S>,
     name: SharedString,
     disabled: bool,
     cx: &App,
@@ -179,7 +200,7 @@ pub fn input(
         &name,
         Role::TextInput,
     );
-    control.node.set_value(state.read(cx).value().to_string());
+    control.node.set_value(state.read(cx).text().to_string());
     if disabled {
         control.node.set_disabled();
     } else {
@@ -188,7 +209,7 @@ pub fn input(
             if r.action == AxAction::SetValue
                 && let Some(ActionData::Value(value)) = r.data
             {
-                state.update(cx, |input, cx| input.set_value(value.to_string(), w, cx));
+                state.update(cx, |input, cx| input.replace(value.to_string(), w, cx));
             }
         });
     }
@@ -222,12 +243,6 @@ impl Wrapped {
             inner: child.into_any_element(),
             kind,
         }
-    }
-}
-impl IntoElement for Wrapped {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 impl Element for Wrapped {

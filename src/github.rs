@@ -33,7 +33,7 @@ pub struct Session {
 /// Login and display name of the signed-in account.
 pub type Profile = (String, String);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PullRequest {
     pub number: String,
     pub title: String,
@@ -43,10 +43,23 @@ pub struct PullRequest {
     pub sha: String,
     /// Whether the head branch lives in this repository rather than in a fork.
     pub same_repository: bool,
+    /// The login of the account that opened it.
+    pub author: String,
 }
 
 /// Runs `git credential <action>` for github.com and returns what Git answers.
 fn credential(
+    directory: &Path,
+    action: &str,
+    fields: &[(&str, &str)],
+    interactive: bool,
+) -> Result<String> {
+    credential_for(HOST, directory, action, fields, interactive)
+}
+
+/// Runs `git credential <action>` for a secret kept under `host`.
+pub fn credential_for(
+    host: &str,
     directory: &Path,
     action: &str,
     fields: &[(&str, &str)],
@@ -64,7 +77,7 @@ fn credential(
         // Git Credential Manager then answers from what it has saved and opens no window.
         command.env("GCM_INTERACTIVE", "never");
     }
-    let mut input = format!("protocol=https\nhost={HOST}\n");
+    let mut input = format!("protocol=https\nhost={host}\n");
     for (key, value) in fields {
         input.push_str(&format!("{key}={value}\n"));
     }
@@ -72,7 +85,7 @@ fn credential(
     git::feed(command, "git", &input)
 }
 
-fn field<'a>(reply: &'a str, key: &str) -> Option<&'a str> {
+pub fn field<'a>(reply: &'a str, key: &str) -> Option<&'a str> {
     reply
         .lines()
         .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
@@ -201,7 +214,7 @@ fn failure(error: &str) -> String {
 }
 
 /// A value inside double quotes in a curl config file.
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -257,6 +270,8 @@ pub fn slug(remote: &str) -> Option<String> {
         "ssh://git@github.com/",
         "git@github.com:",
         "git://github.com/",
+        // An HTTPS address as a snapshot keeps it: without its scheme and sign-in.
+        "github.com/",
     ]
     .iter()
     .find_map(|prefix| {
@@ -333,6 +348,7 @@ fn pulls(list: &Value, slug: &str) -> Vec<PullRequest> {
                 same_repository: pull["head"]["repo"]["full_name"]
                     .as_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case(slug)),
+                author: pull["user"]["login"].as_str().unwrap_or_default().to_owned(),
             })
         })
         .collect()
@@ -405,6 +421,68 @@ pub fn checks(session: &Session, slug: &str, sha: &str) -> Result<String> {
     Ok(check_lines(&runs, &statuses))
 }
 
+/// GitHub's emoji names, without colons, in order.
+pub fn emoji(session: &Session) -> Result<Vec<String>> {
+    let list = request(session, "GET", "/emojis", None)?;
+    let mut names: Vec<_> = list.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Logins of the people who committed to `slug`, most commits first, without bots.
+pub fn people(session: &Session, slug: &str) -> Result<Vec<String>> {
+    let list = request(session, "GET", &format!("/repos/{slug}/contributors?per_page=100"), None)?;
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|person| person["login"].as_str())
+        .filter(|login| !login.ends_with("[bot]"))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The issues and pull requests of `slug`, open or closed, most recently updated first:
+/// number and title.
+pub fn issues(session: &Session, slug: &str) -> Result<Vec<(String, String)>> {
+    let list = request(session, "GET", &format!("/repos/{slug}/issues?state=all&sort=updated&per_page=100"), None)?;
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| Some((issue["number"].as_u64()?.to_string(), issue["title"].as_str()?.to_owned())))
+        .collect())
+}
+
+/// The names of the checks that failed, from lines as [`checks`] writes them.
+pub fn failed(lines: &str) -> Vec<String> {
+    lines
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            (fields.get(2) == Some(&"fail")).then(|| fields[0].to_owned())
+        })
+        .collect()
+}
+
+/// The reviews of a pull request, oldest first: id, the reviewer's login and the state, such
+/// as `APPROVED`.
+pub fn reviews(session: &Session, slug: &str, number: &str) -> Result<Vec<(String, String, String)>> {
+    let list = request(session, "GET", &format!("/repos/{slug}/pulls/{number}/reviews?per_page=100"), None)?;
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|review| {
+            Some((
+                review["id"].as_u64()?.to_string(),
+                review["user"]["login"].as_str()?.to_owned(),
+                review["state"].as_str()?.to_owned(),
+            ))
+        })
+        .collect())
+}
+
 /// Runs the failed jobs of a workflow run again.
 pub fn rerun_failed(session: &Session, slug: &str, run: &str) -> Result<()> {
     request(
@@ -414,6 +492,61 @@ pub fn rerun_failed(session: &Session, slug: &str, run: &str) -> Result<()> {
         None,
     )
     .map(|_| ())
+}
+
+/// Each commit's id and the address of its author's picture, as GitHub lists them. A commit
+/// whose author has no GitHub account is left out, and so is a picture on any other host.
+fn faces(list: &Value) -> Vec<(String, String)> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|commit| {
+            let picture = commit["author"]["avatar_url"].as_str()?;
+            picture
+                .starts_with("https://avatars.githubusercontent.com/")
+                .then_some((commit["sha"].as_str()?.to_owned(), picture.to_owned()))
+        })
+        .collect()
+}
+
+/// The pictures of the authors of the hundred commits that end at `tip`: which picture each
+/// commit has, and the pictures as the bytes GitHub sent.
+/// shortcut: one page of a hundred commits, so older rows of History show no picture; ask
+/// for a second page when that is missed.
+pub fn avatars(session: &Session, slug: &str, tip: &str) -> Result<(Vec<(String, usize)>, Vec<Vec<u8>>)> {
+    let path = format!("/repos/{slug}/commits?sha={tip}&per_page=100");
+    let listed = faces(&request(session, "GET", &path, None)?);
+    let mut addresses: Vec<&str> = Vec::new();
+    let commits = listed
+        .iter()
+        .map(|(sha, address)| {
+            let known = addresses.iter().position(|known| known == address);
+            let at = known.unwrap_or_else(|| {
+                addresses.push(address);
+                addresses.len() - 1
+            });
+            (sha.clone(), at)
+        })
+        .collect();
+    // The pictures are public, so the sign-in token is not sent with these requests.
+    let fetch = |address: &&str| {
+        let small = format!("{address}{}s=64", if address.contains('?') { '&' } else { '?' });
+        let mut command = git::process("curl", &std::env::temp_dir());
+        command.args(["--fail", "--silent", "--proto", "=https", "--max-time", "15"]);
+        command.args(["--max-filesize", "1000000", "--", &small]);
+        command.output().map(|output| output.stdout).unwrap_or_default()
+    };
+    Ok((commits, addresses.iter().map(fetch).collect()))
+}
+
+/// Forks `slug` to the signed-in account and returns the fork's clone address. GitHub
+/// answers with the fork the account already has, when it has one.
+pub fn fork(session: &Session, slug: &str) -> Result<String> {
+    let fork = request(session, "POST", &format!("/repos/{slug}/forks"), None)?;
+    fork["clone_url"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "GitHub forked the repository but did not return its address.".to_owned())
 }
 
 /// Creates a private repository on the signed-in account and returns its clone address.
@@ -435,12 +568,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_pictures_from_github_s_own_host_are_listed() {
+        let list = json!([
+            { "sha": "a1", "author": { "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4" } },
+            { "sha": "b2", "author": null },
+            { "sha": "c3", "author": { "avatar_url": "https://example.com/u/1" } },
+        ]);
+        let expected = ("a1".to_owned(), "https://avatars.githubusercontent.com/u/1?v=4".to_owned());
+        assert_eq!(faces(&list), [expected]);
+    }
+
+    #[test]
     fn reads_the_repository_from_github_remotes_only() {
         for remote in [
             "https://github.com/Jarvis095/GitDesk.git",
             "https://GitHub.com/Jarvis095/GitDesk/",
             "git@github.com:Jarvis095/GitDesk.git",
             "ssh://git@github.com/Jarvis095/GitDesk",
+            "github.com/Jarvis095/GitDesk.git",
         ] {
             assert_eq!(slug(remote).as_deref(), Some("Jarvis095/GitDesk"), "{remote}");
         }

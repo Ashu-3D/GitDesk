@@ -18,6 +18,8 @@ pub struct Button {
     selected: Option<bool>,
     row: bool,
     click: Option<Click>,
+    size: ControlSize,
+    children: Vec<AnyElement>,
 }
 
 impl Button {
@@ -32,6 +34,8 @@ impl Button {
             selected: None,
             row: false,
             click: None,
+            size: ControlSize::Medium,
+            children: Vec::new(),
         }
     }
     pub fn named(mut self, name: impl Into<SharedString>) -> Self {
@@ -54,7 +58,8 @@ impl Button {
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.name = label.into();
-        self.inner = self.inner.label(self.name.clone());
+        self.children
+            .push(div().flex_none().child(self.name.clone()).into_any_element());
         self
     }
     pub fn tooltip(mut self, label: impl Into<SharedString>) -> Self {
@@ -77,7 +82,7 @@ impl Styled for Button {
 }
 impl ParentElement for Button {
     fn extend(&mut self, e: impl IntoIterator<Item = AnyElement>) {
-        self.inner.extend(e);
+        self.children.extend(e);
     }
 }
 impl ButtonVariants for Button {
@@ -105,7 +110,8 @@ impl Selectable for Button {
 }
 impl Sizable for Button {
     fn with_size(mut self, size: impl Into<ControlSize>) -> Self {
-        self.inner = self.inner.with_size(size);
+        self.size = size.into();
+        self.inner = self.inner.with_size(self.size);
         self
     }
 }
@@ -120,16 +126,39 @@ impl RenderOnce for Button {
             .clone();
         let f = focus.clone();
         let click = self.click.clone();
-        let inner = self
-            .inner
-            .on_click(move |e, w, cx| {
-                f.focus(w);
-                if let Some(click) = &click {
-                    click(e, w, cx);
-                }
-            })
-            .render(w, cx)
-            .into_any_element();
+        let mut inner = self.inner.on_click(move |e, w, cx| {
+            f.focus(w, cx);
+            if let Some(click) = &click {
+                click(e, w, cx);
+            }
+        });
+        // GitDesk is laid out for the button gpui-component drew before 0.11: text at full
+        // size, this much room at the sides, and content placed by the button's own
+        // alignment. The library now centres content in a box as wide as the button, so
+        // ours goes in one child that fills that box.
+        let small = matches!(self.size, ControlSize::Small | ControlSize::XSmall);
+        let side = match self.size {
+            ControlSize::XSmall => 0.25,
+            ControlSize::Small => 0.75,
+            _ => 1.,
+        };
+        let style = inner.style();
+        style.padding.left.get_or_insert(rems(side).into());
+        style.padding.right.get_or_insert(rems(side).into());
+        let justify = style.justify_content.unwrap_or(JustifyContent::Center);
+        if !self.children.is_empty() {
+            let mut content = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .whitespace_normal()
+                .map(|content| if small { content.gap_1() } else { content.gap_2().text_base() })
+                .children(self.children);
+            content.style().justify_content = Some(justify);
+            inner = inner.child(content);
+        }
+        let inner = RenderOnce::render(inner, w, cx).into_any_element();
         // gpui-component draws its focus ring at a fifth of its colour; this one is solid.
         let inner = if focus.is_focused(w) && keyboard_focus(cx) {
             Ring::wrap(inner, cx.theme().ring, cx.theme().background)
@@ -171,12 +200,6 @@ struct Ring {
 impl Ring {
     fn wrap(inner: AnyElement, color: Hsla, gap: Hsla) -> AnyElement {
         Self { inner, color, gap }.into_any_element()
-    }
-}
-impl IntoElement for Ring {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 impl Element for Ring {
@@ -272,7 +295,17 @@ impl Styled for Input {
 }
 impl RenderOnce for Input {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        crate::accessibility::input(self.inner, self.state, self.label, self.disabled, cx)
+        let inner = self.inner.bg(field_fill(self.disabled, cx));
+        crate::accessibility::input(inner, self.state, self.label, self.disabled, cx)
+    }
+}
+/// The fill of a text field. Left to gpui-component, it is a tint of the border colour in the
+/// dark theme and nearly the border colour itself while disabled, and GitDesk's border is ink.
+pub fn field_fill(disabled: bool, cx: &App) -> Hsla {
+    if disabled {
+        cx.theme().muted
+    } else {
+        cx.theme().background
     }
 }
 

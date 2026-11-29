@@ -223,10 +223,315 @@ pub struct Snapshot {
     pub remote: Vec<String>,
     pub stashes: Vec<(String, String)>,
     pub worktrees: Vec<String>,
-    pub tags: Vec<String>,
+    /// Each tag with the commit it names.
+    pub tags: Vec<(String, String)>,
     pub operation: Option<&'static str>,
     /// Commits on this branch that its upstream does not have yet.
     pub unpushed: HashSet<String>,
+}
+
+/// A change to the order of the current branch's own commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewrite {
+    /// Folds a commit into the one before it.
+    Squash,
+    /// Trades places with the commit before it.
+    Earlier,
+    /// Trades places with the commit after it.
+    Later,
+}
+
+/// The rebase that carries out a [`Rewrite`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// The commit the rebase starts after. None when it starts at the very first commit.
+    pub base: Option<String>,
+    /// The oldest commit that changes.
+    pub oldest: String,
+    /// The steps, oldest first, as `git rebase --interactive` reads them.
+    pub todo: String,
+}
+
+impl Snapshot {
+    /// How to apply `rewrite` to the commit `sha`, or nothing when it must not be offered.
+    /// The commits that change, and all after them, have to be this branch's own: not
+    /// pushed, and with no merge among them.
+    pub fn rewrite(&self, sha: &str, rewrite: Rewrite) -> Option<Plan> {
+        let line = self.own_line();
+        let at = line.iter().position(|commit| commit.id == sha)?;
+        let one = [sha.to_owned()];
+        match rewrite {
+            Rewrite::Squash => self.squash_into(&line.get(at + 1)?.id, &one),
+            Rewrite::Earlier => self.place(&one, &line.get(at + 1)?.id, false),
+            Rewrite::Later => self.place(&one, &line.get(at.checked_sub(1)?)?.id, true),
+        }
+    }
+
+    /// Whether `sha` is one of the branch's own commits, which GitDesk may rewrite.
+    pub fn own(&self, sha: &str) -> bool {
+        self.own_line().iter().any(|commit| commit.id == sha)
+    }
+
+    /// How to fold `commits` into `target`, after it in the order they have now. They need
+    /// not follow one another, and every one of them has to be the branch's own.
+    pub fn squash_into(&self, target: &str, commits: &[String]) -> Option<Plan> {
+        let line: Vec<_> = self.own_line().into_iter().rev().collect();
+        let chosen = |commit: &Commit| commits.contains(&commit.id);
+        let folded: Vec<_> = line.iter().filter(|commit| chosen(commit)).map(|commit| ("squash", *commit)).collect();
+        if folded.is_empty() || folded.len() != commits.len() || commits.iter().any(|id| id == target) {
+            return None;
+        }
+        let mut order = Vec::new();
+        for commit in line.iter().filter(|commit| !chosen(commit)) {
+            order.push(("pick", *commit));
+            if commit.id == target {
+                order.extend(folded.iter().copied());
+            }
+        }
+        arrange(&line, &order)
+    }
+
+    /// How to move `commits`, in the order they have now, to just above `target` in the list
+    /// or just below it. Every one of them, and `target`, has to be the branch's own.
+    pub fn place(&self, commits: &[String], target: &str, above: bool) -> Option<Plan> {
+        let line: Vec<_> = self.own_line().into_iter().rev().collect();
+        let at = line.iter().position(|commit| commit.id == target)?;
+        let chosen = |commit: &Commit| commits.contains(&commit.id);
+        let moved: Vec<_> = line.iter().filter(|commit| chosen(commit)).map(|commit| ("pick", *commit)).collect();
+        if moved.is_empty() || moved.len() != commits.len() || commits.iter().any(|id| id == target) {
+            return None;
+        }
+        // The commit they come right after, older than them: none puts them first of all.
+        let after = if above {
+            Some(target)
+        } else {
+            line[..at].iter().rev().find(|commit| !chosen(commit)).map(|commit| commit.id.as_str())
+        };
+        let mut order = if after.is_none() { moved.clone() } else { Vec::new() };
+        for commit in line.iter().filter(|commit| !chosen(commit)) {
+            order.push(("pick", *commit));
+            if Some(commit.id.as_str()) == after {
+                order.extend(moved.iter().copied());
+            }
+        }
+        arrange(&line, &order)
+    }
+
+    /// The commits `from` and `to` and all between them, newest first, when each is the only
+    /// parent of the one above it. History that forks or joins in between is not one change.
+    pub fn run(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        let at = |id: &str| self.commits.iter().position(|commit| commit.id == id);
+        let (a, b) = (at(from)?, at(to)?);
+        let run = &self.commits[a.min(b)..=a.max(b)];
+        run.windows(2)
+            .all(|pair| pair[0].parents.len() == 1 && pair[0].parents[0] == pair[1].id)
+            .then(|| run.iter().map(|commit| commit.id.clone()).collect())
+    }
+
+    /// The branch's own line, newest first: its commits that are not pushed, down to the
+    /// first merge. Empty while an operation is under way.
+    fn own_line(&self) -> Vec<&Commit> {
+        let own = |commit: &&Commit| {
+            self.operation.is_none()
+                && commit.parents.len() < 2
+                && (self.upstream.is_empty() || self.unpushed.contains(&commit.id))
+        };
+        let mut line = Vec::new();
+        let mut next = self.commits.first();
+        while let Some(commit) = next.filter(own) {
+            line.push(commit);
+            next = commit
+                .parents
+                .first()
+                .and_then(|parent| self.commits.iter().find(|c| c.id == *parent));
+        }
+        line
+    }
+}
+
+/// The rebase that puts `line`, the branch's own commits oldest first, in `order`: the same
+/// commits, each with its step. It starts at the first commit whose place changes, and is
+/// nothing when none does.
+fn arrange(line: &[&Commit], order: &[(&str, &Commit)]) -> Option<Plan> {
+    if order.len() != line.len() {
+        return None;
+    }
+    let mut same = line
+        .iter()
+        .zip(order)
+        .take_while(|(old, (step, new))| *step == "pick" && old.id == new.id)
+        .count();
+    // A squash folds into the step before it, which has to be replayed too.
+    if order.get(same)?.0 == "squash" {
+        same = same.checked_sub(1)?;
+    }
+    let oldest = line[same];
+    Some(Plan {
+        base: oldest.parents.first().cloned(),
+        oldest: oldest.id.clone(),
+        todo: order[same..].iter().map(|(step, commit)| format!("{step} {}\n", commit.id)).collect(),
+    })
+}
+
+/// What a diff starts from when the first commit of all is part of it.
+/// shortcut: the SHA-1 id of the empty tree, so a SHA-256 repository shows no diff for a
+/// run that reaches its first commit; ask Git for the id once those repositories turn up.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Switches from `from` to `branch` and repeats `commits` there, oldest first. Uncommitted
+/// work stays behind as a stash named after `from`. A commit that does not apply leaves a
+/// cherry-pick to continue or abort on `branch`.
+pub fn cherry_pick_onto(root: &Path, branch: &str, from: &str, commits: &[String]) -> Result<String> {
+    switch(root, &["switch", "--", branch].map(String::from), from, Carry::Leave)?;
+    let pick: Vec<_> = ["cherry-pick"].into_iter().chain(commits.iter().map(String::as_str)).collect();
+    git(root, &pick)
+}
+
+/// Replays the branch's newest commits in the order of `plan`. The files end up as they
+/// were, so uncommitted work is set aside and put back around it. If Git cannot replay a
+/// commit in its new place, the branch is left as it was.
+pub fn apply_rewrite(root: &Path, plan: &Plan) -> Result<String> {
+    // A branch that was never pushed still shares its older commits with the one it grew from.
+    let holders = git(root, &["branch", "--all", "--contains", &plan.oldest])?;
+    if let Some(other) = holders.lines().find(|line| !line.starts_with('*')) {
+        return Err(format!(
+            "{} also has these commits. Changing them here would leave two copies of them.",
+            other.trim_start_matches(['+', ' ']).trim_start_matches("remotes/")
+        ));
+    }
+    let todo = std::env::temp_dir().join(format!("gitdesk-rebase-{}", std::process::id()));
+    std::fs::write(&todo, &plan.todo).map_err(|error| error.to_string())?;
+    // Git runs the "editor" in a shell and hands it the file holding its own list of steps.
+    // Copying ours over that file is the whole edit.
+    let copy = format!(
+        "cp '{}'",
+        todo.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")
+    );
+    // Git's own autostash puts the work back unstaged, so it is set aside and put back here.
+    let stashed = set_aside(root, "GitDesk: set aside to rewrite commits");
+    let outcome = stashed.clone().and_then(|_| {
+        git_process(root)
+            .env("GIT_SEQUENCE_EDITOR", copy)
+            // A squash keeps both messages, joined as Git joins them.
+            .env("GIT_EDITOR", "true")
+            .args(["rebase", "--interactive"])
+            .arg(plan.base.as_deref().unwrap_or("--root"))
+            .output()
+            .map_err(|error| format!("Could not start git. {error}"))
+            .and_then(|output| result(output, "git"))
+    });
+    let _ = std::fs::remove_file(&todo);
+    let outcome = outcome.map_err(|error| {
+        let _ = git(root, &["rebase", "--abort"]);
+        format!(
+            "Nothing was changed: Git could not replay these commits in the new order. {}",
+            error.lines().next().unwrap_or_default()
+        )
+    });
+    if stashed == Ok(true) {
+        put_back(root)?;
+    }
+    outcome
+}
+
+/// Sets uncommitted work aside in a stash, new files included. `false` when the working
+/// tree was clean, and then there is no stash of ours to pop.
+fn set_aside(root: &Path, message: &str) -> Result<bool> {
+    let newest = || git(root, &["rev-parse", "--quiet", "--verify", "refs/stash"]).ok();
+    let before = newest();
+    stash(root, Some(message))?;
+    Ok(newest() != before)
+}
+
+/// Puts back what `set_aside` took, staged as it was when Git can manage that.
+fn put_back(root: &Path) -> Result<()> {
+    if git(root, &["stash", "pop", "--index"]).is_ok() || git(root, &["stash", "pop"]).is_ok() {
+        return Ok(());
+    }
+    Err("Your uncommitted work could not be put back cleanly. It is kept in the newest stash, and any file Git could not merge is marked as a conflict.".into())
+}
+
+/// Where uncommitted work goes when the branch changes.
+#[derive(Clone, Copy)]
+pub enum Carry {
+    /// Onto the branch being switched to.
+    Bring,
+    /// Into a stash named after the branch it was made on.
+    Leave,
+}
+
+/// Runs the `git switch` in `args` with uncommitted work in the tree.
+pub fn switch(root: &Path, args: &[String], from: &str, carry: Carry) -> Result<String> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match carry {
+        Carry::Leave => {
+            let stashed = set_aside(root, &format!("Changes left on {from}"))?;
+            git(root, &args).inspect_err(|_| {
+                if stashed {
+                    let _ = put_back(root);
+                }
+            })
+        }
+        // Git carries the work itself unless the branches differ in a file that has changes.
+        // Then the work goes through a stash, which merges it into the new branch's file.
+        Carry::Bring => git(root, &args).or_else(|refused| {
+            if !set_aside(root, "GitDesk: carried to another branch")? {
+                return Err(refused);
+            }
+            if let Err(error) = git(root, &args) {
+                put_back(root)?;
+                return Err(error);
+            }
+            put_back(root).map(|()| String::new())
+        }),
+    }
+}
+
+/// Puts the branch back on `before`, where it was until a merge, cherry-pick, rebase or
+/// rewrite moved it to `after`. Uncommitted work is set aside for the move and put back.
+pub fn undo_to(root: &Path, before: &str, after: &str) -> Result<String> {
+    if git(root, &["rev-parse", "HEAD"])?.trim() != after {
+        return Err("The branch has moved since then, so nothing was undone.".into());
+    }
+    let stashed = set_aside(root, "GitDesk: set aside to undo")?;
+    // The tree is clean here, so nothing uncommitted is lost, and the commits that are
+    // left behind stay in the reflog.
+    let moved = git(root, &["reset", "--hard", before]);
+    if stashed {
+        put_back(root)?;
+    }
+    moved
+}
+
+/// The files a merge of `branch` into the current branch would leave in conflict, worked out
+/// without touching the repository. `None` when Git cannot say, as before version 2.38.
+pub fn merge_conflicts(root: &Path, branch: &str) -> Option<Vec<String>> {
+    let output = git_process(root)
+        .args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", branch])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    // The tree Git wrote comes first. Without it, Git did not get as far as merging.
+    lines.next()?;
+    match output.status.code()? {
+        0 => Some(Vec::new()),
+        1 => Some(lines.map(str::to_owned).collect()),
+        _ => None,
+    }
+}
+
+/// A fetch nobody asked for. It may not prompt for a password or a passphrase, and its
+/// failure is not reported.
+pub fn fetch_quietly(root: &Path) -> bool {
+    git_process(root)
+        .args(["-c", "credential.interactive=false"])
+        .env("GCM_INTERACTIVE", "never")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .args(["fetch", "--all", "--prune", "--quiet"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 pub fn process(program: &str, directory: &Path) -> Command {
@@ -265,8 +570,15 @@ fn result(output: Output, program: &str) -> Result<String> {
 
 /// Git as GitDesk runs it: paths are taken literally and it never waits for typed input.
 fn git_process(directory: &Path) -> Command {
+    let mut command = git_loose(directory);
+    command.arg("--literal-pathspecs");
+    command
+}
+
+/// Git that reads pathspecs its own way, for the commands that take none from a user.
+fn git_loose(directory: &Path) -> Command {
     let mut command = process("git", directory);
-    command.args(["--no-pager", "--literal-pathspecs"]);
+    command.arg("--no-pager");
     // Git for Windows stops at 260 characters unless told otherwise, and then cannot create
     // or even see a file whose path is longer.
     if cfg!(windows) {
@@ -274,6 +586,19 @@ fn git_process(directory: &Path) -> Command {
     }
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
+}
+
+/// Stashes the working tree, new files included. With `--literal-pathspecs` Git saves the
+/// new files and then leaves them in the tree, where they stop the stash from being applied
+/// again, so this one command runs without it.
+pub fn stash(root: &Path, message: Option<&str>) -> Result<String> {
+    let mut command = git_loose(root);
+    command.args(["stash", "push", "--include-untracked"]);
+    if let Some(message) = message {
+        command.args(["--message", message]);
+    }
+    let output = command.output().map_err(|error| format!("Could not start git. {error}"))?;
+    result(output, "git")
 }
 
 /// The newest line Git reported while talking to a remote.
@@ -418,21 +743,30 @@ fn lines(output: String) -> Vec<String> {
 }
 
 /// Local branches, remote branches and tags by short name, read in one Git call. Symbolic
-/// refs such as `origin/HEAD` are left out.
-fn ref_lists(root: &Path) -> Result<[Vec<String>; 3]> {
+/// refs such as `origin/HEAD` are left out. Each tag comes with the commit it names.
+#[allow(clippy::type_complexity)]
+fn ref_lists(root: &Path) -> Result<(Vec<String>, Vec<String>, Vec<(String, String)>)> {
     const SPACES: [&str; 3] = ["refs/heads/", "refs/remotes/", "refs/tags/"];
-    let format = "--format=%(refname)%09%(refname:short)%09%(symref)";
+    // An annotated tag is an object of its own; `*objectname` is the commit behind it.
+    let format =
+        "--format=%(refname)%09%(refname:short)%09%(symref)%09%(*objectname)%09%(objectname)";
     let output = git(root, &[&["for-each-ref", format][..], &SPACES].concat())?;
-    let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+    let (mut local, mut remote, mut tags) = (Vec::new(), Vec::new(), Vec::new());
     for line in output.lines() {
         let mut fields = line.split('\t');
-        if let (Some(full), Some(name), Some("")) = (fields.next(), fields.next(), fields.next())
-            && let Some(space) = SPACES.iter().position(|space| full.starts_with(space))
-        {
-            lists[space].push(name.to_owned());
+        let (Some(full), Some(name), Some("")) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let commit = fields.find(|id| !id.is_empty()).unwrap_or_default();
+        match SPACES.iter().position(|space| full.starts_with(space)) {
+            Some(0) => local.push(name.to_owned()),
+            Some(1) => remote.push(name.to_owned()),
+            Some(_) => tags.push((name.to_owned(), commit.to_owned())),
+            None => {}
         }
     }
-    Ok(lists)
+    Ok((local, remote, tags))
 }
 
 fn worktree_status(output: &str) -> Vec<FileChange> {
@@ -579,7 +913,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     } else {
         HashSet::new()
     };
-    let [local, remote, tags] = ref_lists(&root)?;
+    let (local, remote, tags) = ref_lists(&root)?;
     Ok(Snapshot {
         branch,
         upstream,
@@ -606,18 +940,67 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
 
 pub const PREVIEW_LINES: usize = 2500;
 const PREVIEW_BYTES: usize = 1024 * 1024;
+#[derive(Default)]
 pub struct Preview {
     pub text: String,
     pub truncated: bool,
+    /// The file before and after the change, when it is a picture GitDesk can draw.
+    pub images: Option<[Option<Vec<u8>>; 2]>,
 }
 
 impl From<String> for Preview {
     fn from(text: String) -> Self {
         Self {
             text,
-            truncated: false,
+            ..Self::default()
         }
     }
+}
+
+/// A picture larger than this is not loaded to be shown.
+const IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether a path names a picture GitDesk can draw.
+pub fn is_image(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Both sides of a changed picture. Each side names a commit, or the index when empty; no
+/// `after` means the file in the working tree. A side is missing when the file is not there,
+/// as before it was added or after it was deleted.
+pub fn image_sides(
+    root: &Path,
+    path: &str,
+    before: &str,
+    after: Option<&str>,
+) -> Option<[Option<Vec<u8>>; 2]> {
+    if !is_image(path) {
+        return None;
+    }
+    let stored = |commit: &str| {
+        // `--filters` gives the picture itself where Git LFS keeps only a pointer.
+        let output = git_process(root)
+            .args(["cat-file", "--filters", &format!("{commit}:{path}")])
+            .output()
+            .ok()?;
+        (output.status.success() && output.stdout.len() <= IMAGE_BYTES).then_some(output.stdout)
+    };
+    Some([
+        stored(before),
+        match after {
+            Some(commit) => stored(commit),
+            None => std::fs::read(root.join(path))
+                .ok()
+                .filter(|bytes| bytes.len() <= IMAGE_BYTES),
+        },
+    ])
 }
 
 fn read_preview(reader: impl Read) -> io::Result<(Vec<u8>, bool)> {
@@ -681,11 +1064,29 @@ pub fn preview(root: &Path, args: &[&str]) -> Result<Preview> {
         }
         let text =
             String::from_utf8(bytes).map_err(|_| "This file cannot be previewed as UTF-8 text.")?;
-        Ok(Preview { text, truncated })
+        Ok(Preview {
+            text,
+            truncated,
+            images: None,
+        })
     })
 }
 
-pub fn diff(root: &Path, file: &FileChange, staged: bool, whitespace: bool) -> Result<Preview> {
+/// A changed submodule is shown as the commits it gained and lost, and whether it has work
+/// of its own that is not committed, in place of two commit ids.
+pub const SUBMODULE_LOG: &str = "--submodule=log";
+
+/// Asks Git for every line of the file around its changes.
+/// shortcut: a number larger than any file, since Git has no word for "all of it".
+pub const WHOLE_FILE: &str = "--unified=1000000";
+
+pub fn diff(
+    root: &Path,
+    file: &FileChange,
+    staged: bool,
+    whitespace: bool,
+    whole: bool,
+) -> Result<Preview> {
     // Hunks and lines are staged by applying this text, which needs the usual a/ and b/
     // before each path whatever `diff.noprefix` and its relatives say.
     let mut args = vec![
@@ -693,11 +1094,15 @@ pub fn diff(root: &Path, file: &FileChange, staged: bool, whitespace: bool) -> R
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        SUBMODULE_LOG,
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ];
     if whitespace {
         args.push("--ignore-all-space");
+    }
+    if whole {
+        args.push(WHOLE_FILE);
     }
     if file.index == '?' {
         args.extend([
@@ -712,7 +1117,13 @@ pub fn diff(root: &Path, file: &FileChange, staged: bool, whitespace: bool) -> R
         }
         args.extend(["--", &file.path]);
     }
-    preview(root, &args)
+    let mut preview = preview(root, &args)?;
+    preview.images = if staged {
+        image_sides(root, &file.path, "HEAD", Some(""))
+    } else {
+        image_sides(root, &file.path, "", None)
+    };
+    Ok(preview)
 }
 
 pub fn stage_patch(root: &Path, patch: &str) -> Result<String> {
@@ -943,7 +1354,42 @@ fn format_blame(output: &str) -> String {
     }
 }
 
-pub fn new_repo(parent: &Path, name: &str) -> Result<PathBuf> {
+/// The files a new repository starts with.
+#[derive(Clone, Copy, Default)]
+pub struct Starter {
+    pub readme: bool,
+    /// Which of [`IGNORES`] to write. The first is none.
+    pub ignore: usize,
+    /// Which of [`LICENSES`] to write. The first is none.
+    pub license: usize,
+}
+
+/// `.gitignore` files to start from: the name in the list, the label once it is chosen, and
+/// the text.
+/// shortcut: a few short lists written for GitDesk, not GitHub's collection of templates;
+/// add a row when a language is missed.
+pub const IGNORES: [(&str, &str, &str); 8] = [
+    ("None", ".gitignore: none", ""),
+    ("C and C++", ".gitignore: C and C++", "build/\n*.o\n*.obj\n*.a\n*.lib\n*.so\n*.dll\n*.dylib\n*.exe\n*.out\n"),
+    ("C#", ".gitignore: C#", "bin/\nobj/\n.vs/\n*.user\n"),
+    ("Go", ".gitignore: Go", "*.exe\n*.exe~\n*.dll\n*.so\n*.dylib\n*.test\n*.out\ngo.work\n"),
+    ("Java", ".gitignore: Java", "*.class\n*.jar\n*.war\ntarget/\nbuild/\n.gradle/\n"),
+    ("Node", ".gitignore: Node", "node_modules/\ndist/\n.env\nnpm-debug.log*\n"),
+    ("Python", ".gitignore: Python", "__pycache__/\n*.py[cod]\n.venv/\nvenv/\nbuild/\ndist/\n*.egg-info/\n.pytest_cache/\n"),
+    ("Rust", ".gitignore: Rust", "/target/\n"),
+];
+
+/// Licenses to start from, as [`IGNORES`] is laid out.
+pub const LICENSES: [(&str, &str, &str); 4] = [
+    ("None", "License: none", ""),
+    ("MIT", "License: MIT", include_str!("../assets/licenses/MIT.txt")),
+    ("Apache 2.0", "License: Apache 2.0", include_str!("../assets/licenses/Apache-2.0.txt")),
+    ("GNU GPL 3.0", "License: GNU GPL 3.0", include_str!("../assets/licenses/GPL-3.0.txt")),
+];
+
+/// Creates the repository `name` in `parent` with the files of `starter`, which are left
+/// for the user to read and commit.
+pub fn new_repo(parent: &Path, name: &str, starter: Starter) -> Result<PathBuf> {
     let path = new_path(parent, name)?;
     git(
         parent,
@@ -954,7 +1400,36 @@ pub fn new_repo(parent: &Path, name: &str) -> Result<PathBuf> {
             path.to_str().ok_or("Unsupported directory name.")?,
         ],
     )?;
+    let write = |file: &str, text: String| {
+        std::fs::write(path.join(file), text).map_err(|error| format!("Could not write {file}. {error}"))
+    };
+    if starter.readme {
+        write("README.md", format!("# {name}\n"))?;
+    }
+    if let Some((_, _, text)) = IGNORES.get(starter.ignore).filter(|_| starter.ignore > 0) {
+        write(".gitignore", text.to_string())?;
+    }
+    if let Some((_, _, text)) = LICENSES.get(starter.license).filter(|_| starter.license > 0) {
+        // The MIT text names its year and holder. Without a Git user name the holder stays
+        // a blank to fill in.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let year = year_of(now.map_or(0, |since| since.as_secs())).to_string();
+        let holder = git(&path, &["config", "user.name"]).unwrap_or_default();
+        let holder = Some(holder.trim()).filter(|name| !name.is_empty()).unwrap_or("[fullname]");
+        write("LICENSE", text.replace("[year]", &year).replace("[fullname]", holder))?;
+    }
     Ok(path)
+}
+
+/// The year, in UTC, of a moment given in seconds since 1970.
+fn year_of(seconds: u64) -> u64 {
+    // Howard Hinnant's days-to-date, cut down to the year. Its years begin in March.
+    let days = seconds / 86_400 + 719_468;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    days / 146_097 * 400 + year_of_era + u64::from(day_of_year >= 306)
 }
 
 pub fn new_path(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -1019,6 +1494,47 @@ pub fn delete_remote_branch(root: &Path, branch: &str) -> Result<String> {
     let (remote, name) = remote_branch(root, branch)?;
     let reference = format!("refs/heads/{name}");
     git(root, &["push", "--delete", "--", &remote, &reference])
+}
+
+/// Whether a push was refused because the account may not write to the repository.
+pub fn push_denied(error: &str) -> bool {
+    error.contains("Permission to ") && error.contains(" denied to ")
+}
+
+/// Makes `fork` the repository's origin, keeps the old origin as `upstream`, and pushes the
+/// current branch to the fork.
+pub fn push_to_fork(root: &Path, fork: &str, progress: &Progress) -> Result<String> {
+    let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map_err(|_| "Check out a branch before pushing.".to_owned())?;
+    // The original stays reachable as `upstream`, unless a remote already has that name.
+    if git(root, &["remote", "get-url", "upstream"]).is_ok() {
+        git(root, &["remote", "set-url", "origin", fork])?;
+    } else {
+        git(root, &["remote", "rename", "origin", "upstream"])?;
+        git(root, &["remote", "add", "origin", fork])?;
+    }
+    let refspec = format!("HEAD:refs/heads/{}", branch.trim_end());
+    let push = [
+        "-c",
+        "push.followTags=false",
+        "push",
+        "--progress",
+        "--set-upstream",
+        "--",
+        "origin",
+        &refspec,
+    ];
+    // GitHub answers before a new fork can take a push, so the first tries may not find it.
+    let mut tries = 0;
+    loop {
+        match transfer(root, &push, progress) {
+            Err(error) if tries < 5 && error.contains("not found") => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 /// Pushes the current branch. `force` overwrites the upstream only if it has not moved since
@@ -1286,12 +1802,13 @@ mod preview_tests {
 #[cfg(test)]
 mod changed_files_tests {
     use super::{
-        ChangedFiles, FileRow, Transfer, backup, first_bad_commit, fit, format_blame,
-        ignore_pattern, transfer_line, worktree_status,
+        ChangedFiles, Commit, FileRow, Plan, Rewrite, Snapshot, Transfer, backup,
+        first_bad_commit, fit, format_blame, ignore_pattern, transfer_line, worktree_status,
     };
 
     #[test]
     fn transfer_publishes_progress_and_returns_what_git_said_on_failure() {
+        let _alone = ONE_TRANSFER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = std::env::temp_dir().join(format!("gitdesk-transfer-{}", std::process::id()));
         let source = root.join("source");
         std::fs::create_dir_all(&source).unwrap();
@@ -1343,6 +1860,10 @@ mod changed_files_tests {
         assert_eq!(ended.expect("the transfer did not stop"), Err("Cancelled.".into()));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Cancelling stops whichever transfer is running, as the app runs one at a time. Tests
+    /// that transfer hold this, so that one does not cancel another's.
+    static ONE_TRANSFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A new repository that can commit, with one committed file.
     fn repository(name: &str, file: &str, text: &str) -> std::path::PathBuf {
@@ -1425,6 +1946,375 @@ mod changed_files_tests {
     }
 
     #[test]
+    fn only_the_branch_s_own_commits_can_be_squashed_or_moved() {
+        let commit = |id: &str, parents: &[&str]| Commit {
+            id: id.into(),
+            short: id.into(),
+            author: String::new(),
+            date: String::new(),
+            subject: id.into(),
+            parents: parents.iter().map(|parent| parent.to_string()).collect(),
+        };
+        let mut snapshot = Snapshot {
+            commits: vec![
+                commit("d", &["c"]),
+                commit("c", &["b"]),
+                commit("b", &["a"]),
+                commit("a", &[]),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            snapshot.rewrite("c", Rewrite::Squash),
+            Some(Plan {
+                base: Some("a".into()),
+                oldest: "b".into(),
+                todo: "pick b\nsquash c\npick d\n".into(),
+            })
+        );
+        // Only the two that trade places are replayed when nothing is newer than them.
+        let later = snapshot.rewrite("c", Rewrite::Later).unwrap();
+        assert_eq!((later.todo.as_str(), later.base.as_deref()), ("pick d\npick c\n", Some("b")));
+        // Trading places with the first commit of all starts the rebase at the root.
+        let earlier = snapshot.rewrite("b", Rewrite::Earlier).unwrap();
+        assert_eq!((earlier.todo.as_str(), earlier.base), ("pick b\npick a\npick c\npick d\n", None));
+        // Nothing is before the first commit or after the newest.
+        assert_eq!(snapshot.rewrite("a", Rewrite::Squash), None);
+        assert_eq!(snapshot.rewrite("d", Rewrite::Later), None);
+
+        // A run of commits is one stretch of the list, and folds into its oldest.
+        let ids = |run: &[&str]| run.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(snapshot.run("b", "d"), Some(ids(&["d", "c", "b"])));
+        assert_eq!(snapshot.run("x", "d"), None);
+        let folded = snapshot.squash_into("a", &ids(&["c", "b"])).unwrap();
+        assert_eq!((folded.todo.as_str(), folded.base), ("pick a\nsquash b\nsquash c\npick d\n", None));
+        assert_eq!(snapshot.squash_into("c", &[]), None);
+        assert_eq!(snapshot.squash_into("c", &ids(&["c"])), None);
+        // Commits apart from each other fold too, and only what changes is replayed.
+        let apart = snapshot.squash_into("b", &ids(&["d"])).unwrap();
+        assert_eq!((apart.todo.as_str(), apart.base.as_deref()), ("pick b\nsquash d\npick c\n", Some("a")));
+        // Dropped above or below another commit, commits keep their own order.
+        let above = snapshot.place(&ids(&["d"]), "a", true).unwrap();
+        assert_eq!((above.todo.as_str(), above.base.as_deref()), ("pick d\npick b\npick c\n", Some("a")));
+        let first = snapshot.place(&ids(&["d", "b"]), "a", false).unwrap();
+        assert_eq!((first.todo.as_str(), first.base), ("pick b\npick d\npick a\npick c\n", None));
+        assert_eq!(snapshot.place(&ids(&["c"]), "b", true), None, "already there");
+        assert_eq!(snapshot.place(&ids(&["c"]), "d", false), None, "already there");
+
+        // With `b` and `a` pushed, only `d` and `c` are this branch's to change.
+        snapshot.upstream = "origin/main".into();
+        snapshot.unpushed = ["d", "c"].map(String::from).into();
+        assert!(snapshot.rewrite("d", Rewrite::Squash).is_some());
+        assert_eq!(snapshot.rewrite("c", Rewrite::Squash), None);
+        assert_eq!(snapshot.rewrite("b", Rewrite::Later), None);
+        assert_eq!(snapshot.squash_into("b", &ids(&["c"])), None);
+        assert_eq!(snapshot.place(&ids(&["d"]), "b", true), None);
+        assert!(snapshot.own("c") && !snapshot.own("b"));
+        // A merge is not replayed, nor anything under it, and no run crosses it.
+        snapshot.commits[1].parents.push("x".into());
+        assert_eq!(snapshot.rewrite("d", Rewrite::Squash), None);
+        assert_eq!(snapshot.run("b", "d"), None);
+        snapshot.commits[1].parents.pop();
+        snapshot.operation = Some("Rebase");
+        assert_eq!(snapshot.rewrite("d", Rewrite::Squash), None);
+    }
+
+    #[test]
+    fn commits_are_squashed_and_moved_and_a_failure_changes_nothing() {
+        let root = repository("rewrite", "a.txt", "a\n");
+        let git = |args: &[&str]| super::git(&root, args).unwrap();
+        let commit = |file: &str, text: &str, subject: &str| {
+            std::fs::write(root.join(file), text).unwrap();
+            git(&["add", file]);
+            git(&["commit", "--quiet", "-m", subject, "--", file]);
+        };
+        for name in ["b", "c", "d"] {
+            commit(&format!("{name}.txt"), name, name);
+        }
+        // Work that is not committed is carried across, staged as it was.
+        std::fs::write(root.join("a.txt"), "staged\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        git(&["add", "--all"]);
+        std::fs::write(root.join("a.txt"), "edited\n").unwrap();
+        let work = "MM a.txt\nA  new.txt\n";
+        let status = || git(&["status", "--short"]);
+        let subjects = || git(&["log", "--format=%s"]).replace('\n', " ");
+        let rewrite = |subject: &str, rewrite| {
+            let snapshot = super::snapshot(&root).unwrap();
+            let commit = snapshot.commits.iter().find(|c| c.subject == subject).unwrap();
+            let plan = snapshot.rewrite(&commit.id, rewrite).expect("an own commit");
+            super::apply_rewrite(&root, &plan)
+        };
+        rewrite("c", Rewrite::Later).unwrap();
+        assert_eq!(subjects(), "c d b First ");
+        rewrite("c", Rewrite::Earlier).unwrap();
+        assert_eq!(subjects(), "d c b First ");
+        rewrite("d", Rewrite::Squash).unwrap();
+        assert_eq!(subjects(), "c b First ");
+        assert_eq!(git(&["log", "-1", "--format=%B"]).trim_end(), "c\n\nd");
+        assert!(root.join("c.txt").is_file() && root.join("d.txt").is_file());
+        assert_eq!(status(), work);
+
+        // Several commits become one, and are repeated on another branch as they were.
+        git(&["branch", "copy", "HEAD~2"]);
+        commit("e.txt", "e", "e");
+        commit("f.txt", "f", "f");
+        let snapshot = super::snapshot(&root).unwrap();
+        let id = |subject: &str| snapshot.commits.iter().find(|c| c.subject == subject).unwrap().id.clone();
+        let run = snapshot.run(&id("b"), &id("e")).unwrap();
+        let (oldest, rest) = run.split_last().unwrap();
+        super::apply_rewrite(&root, &snapshot.squash_into(oldest, rest).unwrap()).unwrap();
+        assert_eq!(subjects(), "f b First ");
+        assert_eq!(git(&["log", "-1", "--format=%B", "HEAD~1"]).trim_end(), "b\n\nc\n\nd\n\ne");
+        assert_eq!(status(), work);
+        // The run is newest first. Its two newest go to `copy`, and the work stays behind.
+        super::cherry_pick_onto(&root, "copy", "main", &[run[1].clone(), run[0].clone()]).unwrap();
+        assert_eq!(subjects(), "e c First ");
+        assert_eq!(status(), "");
+        git(&["switch", "--quiet", "main"]);
+        git(&["stash", "pop", "--quiet", "--index"]);
+        assert_eq!(status(), work);
+
+        // Two commits that each need the other's lines cannot trade places.
+        commit("b.txt", "one\n", "one");
+        commit("b.txt", "two\n", "two");
+        let error = rewrite("two", Rewrite::Earlier).unwrap_err();
+        assert!(error.starts_with("Nothing was changed"), "{error}");
+        assert_eq!(subjects(), "two one f b First ");
+        assert_eq!(super::operation(&root), None);
+        assert_eq!(status(), work);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "edited\n");
+        assert!(git(&["stash", "list"]).is_empty());
+
+        // Another branch that has the commits would be left with the old copies.
+        git(&["branch", "other", "HEAD~1"]);
+        let error = rewrite("two", Rewrite::Squash).unwrap_err();
+        assert!(error.starts_with("other also has these commits"), "{error}");
+        assert_eq!(subjects(), "two one f b First ");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn work_is_brought_along_or_left_behind_when_the_branch_changes() {
+        let root = repository("switch", "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n");
+        let git = |args: &[&str]| super::git(&root, args).unwrap();
+        // `apart` changes the first line of the file; `main` is about to change its last.
+        git(&["switch", "--quiet", "-c", "apart"]);
+        std::fs::write(root.join("a.txt"), "one\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+        git(&["commit", "--quiet", "-am", "apart"]);
+        git(&["switch", "--quiet", "main"]);
+        git(&["branch", "same"]);
+        let edit = || std::fs::write(root.join("a.txt"), "1\n2\n3\n4\n5\n6\n7\neight\n").unwrap();
+        let to = |branch: &str, carry| {
+            let from = git(&["branch", "--show-current"]);
+            let args = ["switch", "--", branch].map(String::from);
+            super::switch(&root, &args, from.trim(), carry)
+        };
+        let file = || std::fs::read_to_string(root.join("a.txt")).unwrap();
+
+        // A stash takes new files out of the tree, and gives them back.
+        edit();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        super::stash(&root, None).unwrap();
+        assert_eq!(git(&["status", "--short"]), "");
+        git(&["stash", "pop", "--quiet"]);
+        assert_eq!(git(&["status", "--short"]), " M a.txt\n?? new.txt\n");
+
+        to("same", super::Carry::Leave).unwrap();
+        assert_eq!(git(&["status", "--short"]), "");
+        assert_eq!(git(&["stash", "list", "--format=%gs"]), "On main: Changes left on main\n");
+        git(&["stash", "pop", "--quiet"]);
+        assert!(root.join("new.txt").is_file());
+
+        // Git refuses to carry a change into a branch whose copy of the file differs.
+        assert!(super::git(&root, &["switch", "apart"]).is_err());
+        to("apart", super::Carry::Bring).unwrap();
+        assert_eq!(git(&["branch", "--show-current"]), "apart\n");
+        assert_eq!(file(), "one\n2\n3\n4\n5\n6\n7\neight\n");
+        assert_eq!(git(&["stash", "list"]), "");
+
+        // A branch that is not there leaves the work where it was.
+        assert!(to("missing", super::Carry::Leave).is_err());
+        assert!(to("missing", super::Carry::Bring).is_err());
+        assert_eq!(file(), "one\n2\n3\n4\n5\n6\n7\neight\n");
+        assert_eq!(git(&["stash", "list"]), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_merge_is_previewed_and_can_be_undone_with_work_in_the_tree() {
+        let root = repository("undo", "a.txt", "a\n");
+        let git = |args: &[&str]| super::git(&root, args).unwrap();
+        let commit = |file: &str, text: &str, subject: &str| {
+            std::fs::write(root.join(file), text).unwrap();
+            git(&["add", file]);
+            git(&["commit", "--quiet", "-m", subject, "--", file]);
+        };
+        git(&["switch", "--quiet", "-c", "clash"]);
+        commit("a.txt", "theirs\n", "theirs");
+        git(&["switch", "--quiet", "-c", "side", "main"]);
+        commit("b.txt", "b\n", "side");
+        git(&["tag", "light"]);
+        git(&["tag", "--annotate", "-m", "note", "noted"]);
+        git(&["switch", "--quiet", "main"]);
+        commit("a.txt", "ours\n", "ours");
+
+        assert_eq!(super::merge_conflicts(&root, "side"), Some(Vec::new()));
+        assert_eq!(super::merge_conflicts(&root, "clash"), Some(vec!["a.txt".to_owned()]));
+        assert_eq!(super::merge_conflicts(&root, "missing"), None);
+        assert_eq!(git(&["status", "--short"]), "");
+
+        // Both kinds of tag name the commit they sit on.
+        let side = git(&["rev-parse", "side"]).trim().to_owned();
+        let tags = super::snapshot(&root).unwrap().tags;
+        assert_eq!(tags, [("light".to_owned(), side.clone()), ("noted".to_owned(), side)]);
+
+        let before = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        git(&["merge", "--quiet", "--no-edit", "side"]);
+        let after = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        std::fs::write(root.join("a.txt"), "staged\n").unwrap();
+        git(&["add", "a.txt"]);
+        std::fs::write(root.join("a.txt"), "edited\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        let work = "MM a.txt\n?? new.txt\n";
+        assert_eq!(git(&["status", "--short"]), work);
+
+        // A branch that has moved on is left alone.
+        assert!(super::undo_to(&root, &before, &before).is_err());
+        assert_eq!(git(&["rev-parse", "HEAD"]).trim(), after);
+        super::undo_to(&root, &before, &after).unwrap();
+        assert_eq!(git(&["rev-parse", "HEAD"]).trim(), before);
+        assert_eq!(git(&["status", "--short"]), work);
+        assert!(!root.join("b.txt").exists());
+        assert_eq!(git(&["stash", "list"]), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changed_submodule_lists_its_new_commits() {
+        let library = repository("sub-library", "lib.txt", "one\n");
+        let root = repository("sub-parent", "a.txt", "a\n");
+        let git = |at: &std::path::Path, args: &[&str]| super::git(at, args).unwrap();
+        let from = library.to_string_lossy().replace('\\', "/");
+        git(&root, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "--", &from, "lib"]);
+        git(&root, &["commit", "--quiet", "-m", "Add the library"]);
+        let inside = root.join("lib");
+        std::fs::write(inside.join("lib.txt"), "two\n").unwrap();
+        for args in [
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--quiet", "-am", "Teach the library a second line"],
+        ] {
+            git(&inside, args);
+        }
+        let file = super::FileChange {
+            path: "lib".into(),
+            index: ' ',
+            work_tree: 'M',
+        };
+        let diff = super::diff(&root, &file, false, false, false).unwrap().text;
+        assert!(diff.starts_with("Submodule lib "), "{diff}");
+        assert!(diff.contains("  > Teach the library a second line"), "{diff}");
+        for root in [root, library] {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_new_repository_starts_with_the_files_asked_for() {
+        let parent = std::env::temp_dir().join(format!("gitdesk-starter-{}", std::process::id()));
+        std::fs::create_dir_all(&parent).unwrap();
+        let starter = super::Starter { readme: true, ignore: 1, license: 1 };
+        let root = super::new_repo(&parent, "demo", starter).unwrap();
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(read("README.md"), "# demo\n");
+        assert_eq!(read(".gitignore"), super::IGNORES[1].2);
+        let license = read("LICENSE");
+        assert!(license.starts_with("MIT License") && !license.contains("[year]"), "{license}");
+        // Nothing is written that was not asked for.
+        let plain = super::new_repo(&parent, "plain", super::Starter::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 1);
+        assert_eq!(
+            [0, 946_684_799, 946_684_800, 951_782_400, 1_700_000_000].map(super::year_of),
+            [1970, 1999, 2000, 2000, 2023]
+        );
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn a_refused_push_goes_to_a_fork_and_keeps_the_original_as_upstream() {
+        let _alone = ONE_TRANSFER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(super::push_denied(
+            "remote: Permission to octo/demo.git denied to someone.\nfatal: unable to access 'https://github.com/octo/demo.git/': The requested URL returned error: 403"
+        ));
+        assert!(!super::push_denied("fatal: unable to access 'https://github.com/octo/demo.git/': Could not resolve host: github.com"));
+
+        let root = repository("fork-work", "a.txt", "a\n");
+        let git = |args: &[&str]| super::git(&root, args).unwrap();
+        let bare = |name: &str| {
+            let path = std::env::temp_dir().join(format!("gitdesk-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            let at = path.to_str().unwrap().to_owned();
+            super::git(&std::env::temp_dir(), &["init", "--quiet", "--bare", &at]).unwrap();
+            at
+        };
+        let (original, fork) = (bare("fork-original"), bare("fork-copy"));
+        git(&["remote", "add", "origin", &original]);
+        let progress = super::Progress::default();
+        super::push_to_fork(&root, &fork, &progress).unwrap();
+        assert_eq!(git(&["remote", "get-url", "upstream"]).trim(), original);
+        assert_eq!(git(&["remote", "get-url", "origin"]).trim(), fork);
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "main@{upstream}"]).trim(), "origin/main");
+        let pushed = super::git(std::path::Path::new(&fork), &["rev-parse", "main"]).unwrap();
+        assert_eq!(pushed, git(&["rev-parse", "HEAD"]));
+        // Another fork takes origin's place, and the original is still upstream.
+        let second = bare("fork-second");
+        super::push_to_fork(&root, &second, &progress).unwrap();
+        assert_eq!(git(&["remote", "get-url", "upstream"]).trim(), original);
+        assert_eq!(git(&["remote", "get-url", "origin"]).trim(), second);
+        let _ = std::fs::remove_dir_all(&root);
+        for path in [original, fork, second] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    #[test]
+    fn a_diff_can_show_the_whole_file() {
+        let lines: Vec<String> = (1..=40).map(|n| n.to_string()).collect();
+        let root = repository("whole", "long.txt", &(lines.join("\n") + "\n"));
+        let changed = lines.join("\n").replace("\n20\n", "\ntwenty\n") + "\n";
+        std::fs::write(root.join("long.txt"), changed).unwrap();
+        let file = super::FileChange {
+            path: "long.txt".into(),
+            index: ' ',
+            work_tree: 'M',
+        };
+        let diff = |whole| super::diff(&root, &file, false, false, whole).unwrap().text;
+        assert!(!diff(false).contains("\n 1\n") && diff(false).contains("\n+twenty\n"));
+        assert!(diff(true).contains("\n 1\n") && diff(true).contains("\n 40\n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn both_sides_of_a_changed_picture_are_read() {
+        let root = repository("picture", "logo.PNG", "old");
+        std::fs::write(root.join("logo.PNG"), "staged").unwrap();
+        super::git(&root, &["add", "--all"]).unwrap();
+        std::fs::write(root.join("logo.PNG"), "edited").unwrap();
+        let sides = |before, after| {
+            let sides = super::image_sides(&root, "logo.PNG", before, after).unwrap();
+            sides.map(|side| side.map(|bytes| String::from_utf8(bytes).unwrap()))
+        };
+        assert_eq!(sides("HEAD", Some("")), [Some("old".into()), Some("staged".into())]);
+        assert_eq!(sides("", None), [Some("staged".into()), Some("edited".into())]);
+        // The commit that added the file has nothing before it.
+        assert_eq!(sides("HEAD^", Some("HEAD")), [None, Some("old".into())]);
+        assert!(super::image_sides(&root, "notes.txt", "HEAD", None).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn one_line_is_staged_alone_whatever_prefix_the_user_set() {
         let root = repository("line", "notes.txt", "a\nb\nc\n");
         super::git(&root, &["config", "diff.noprefix", "true"]).unwrap();
@@ -1434,7 +2324,7 @@ mod changed_files_tests {
             index: ' ',
             work_tree: 'M',
         };
-        let diff = super::diff(&root, &file, false, false).unwrap().text;
+        let diff = super::diff(&root, &file, false, false, false).unwrap().text;
         let (header, hunk) = diff.split_at(diff.find("@@").unwrap());
         // The hunk reads " a", "-b", "+B", " c", "+d"; the last line is the one staged.
         let patch = super::line_patch(header, hunk, 4).unwrap();

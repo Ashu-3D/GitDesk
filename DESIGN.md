@@ -29,8 +29,9 @@ Both appearances come from this world; dark is the inversion of the same inks.
 | primary_foreground | `#fffefb` | `#06231a` |
 | ring / selection | teal | teal |
 | added / removed | `#1a7a3d` / `#c04a3a` | `#63c48f` / `#e88a78` |
+| code: keyword / string / number | `#7a3e9d` / `#7a5200` / `#1b5aa6` | `#c49bea` / `#e0b060` / `#7fb2ff` |
 
-The rail is `--ink` in both themes. Green and red mean added and removed, nothing else.
+The rail is `--ink` in both themes. Green and red mean added and removed, nothing else, so code in a diff is colored in violet, amber and blue, and comments in muted_foreground.
 
 ## Type
 

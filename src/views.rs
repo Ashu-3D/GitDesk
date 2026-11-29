@@ -1,12 +1,12 @@
 use super::*;
-use crate::controls::{Button, Input, KeyboardFocus, OneLine, readable};
+use crate::controls::{Button, Input, KeyboardFocus, OneLine, field_fill, readable};
 use std::rc::Rc;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::ButtonVariants,
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     popover::Popover,
-    input::{IndentInline, OutdentInline},
+    input::{IndentInline, OutdentInline, Textarea},
     scroll::{Scrollable, ScrollableElement, Scrollbar},
 };
 
@@ -110,43 +110,27 @@ fn row_inks(selected: bool, cx: &App) -> (Hsla, Hsla) {
         (theme.foreground, theme.muted_foreground)
     }
 }
-fn list_style(selected: bool, cx: &App) -> gpui_component::button::ButtonCustomVariant {
+fn list_style(button: Button, selected: bool, cx: &App) -> Button {
     let theme = cx.theme();
     let (fill, hover) = if selected {
         (theme.foreground, theme.foreground)
     } else {
         (theme.transparent, theme.accent)
     };
-    gpui_component::button::ButtonCustomVariant::new(cx)
-        .color(fill)
-        .foreground(row_inks(selected, cx).0)
-        .hover(hover)
-        .active(hover)
+    painted(button, fill, row_inks(selected, cx).0, hover, cx)
 }
-/// A pill on the top bar: quiet by default, or teal when it is the next action.
-fn on_bar(inverted: bool, cx: &App) -> gpui_component::button::ButtonCustomVariant {
-    let theme = cx.theme();
-    let (fill, ink, hover) = if inverted {
-        (theme.primary, theme.primary_foreground, theme.primary_hover)
-    } else {
-        (theme.transparent, theme.foreground, theme.accent)
-    };
-    gpui_component::button::ButtonCustomVariant::new(cx)
-        .color(fill)
-        .foreground(ink)
-        .border(if inverted { fill } else { theme.input })
-        .hover(hover)
-        .active(hover)
-}
-
-/// A bordered button on a pane: the quiet partner of the orange primary action.
-fn outline_style(cx: &App) -> gpui_component::button::ButtonCustomVariant {
-    gpui_component::button::ButtonCustomVariant::new(cx)
-        .color(cx.theme().background)
-        .foreground(cx.theme().foreground)
-        .border(cx.theme().input)
-        .hover(cx.theme().accent)
-        .active(cx.theme().accent)
+/// A button in colours of its own. The library paints a custom colour as a faint tint of
+/// itself, so the solid fill goes on the button directly.
+fn painted(button: Button, fill: Hsla, ink: Hsla, hover: Hsla, cx: &App) -> Button {
+    button
+        .custom(
+            gpui_component::button::ButtonCustomVariant::new(cx)
+                .color(fill)
+                .foreground(ink)
+                .hover(hover)
+                .active(hover),
+        )
+        .bg(fill)
 }
 /// Width of the list column every page leads with.
 fn list_width(compact: bool) -> f32 {
@@ -188,13 +172,9 @@ fn list_row(selected: bool, cx: &App) -> Div {
         .when(!selected, |line| line.hover(move |style| style.bg(hover)))
 }
 /// A button inside a list row. The row paints hover and selection, so the button stays clear.
-fn clear_style(selected: bool, cx: &App) -> gpui_component::button::ButtonCustomVariant {
+fn clear_style(button: Button, selected: bool, cx: &App) -> Button {
     let clear = cx.theme().transparent;
-    gpui_component::button::ButtonCustomVariant::new(cx)
-        .color(clear)
-        .foreground(row_inks(selected, cx).0)
-        .hover(clear)
-        .active(clear)
+    painted(button, clear, row_inks(selected, cx).0, clear, cx)
 }
 /// A stop on the track: filled once the commit has reached the remote, hollow while it is
 /// still local.
@@ -291,8 +271,93 @@ fn line_counts(lines: git::LineCount, selected: bool, cx: &App) -> Div {
             )
         })
 }
+/// The names of the two versions over a side-by-side diff.
+fn side_labels(labels: [&'static str; 2], cx: &App) -> Div {
+    row()
+        .gap_0()
+        .h(px(26.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .children(labels.into_iter().map(|label| {
+            div()
+                .w_1_2()
+                .px_3()
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child(readable(format!("diff-side-{label}"), label))
+        }))
+}
+/// The last part of a path: the folder's own name.
+fn folder_name(path: &str) -> String {
+    let path = Path::new(path);
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+/// Commits being dragged in History, newest first.
+#[derive(Clone)]
+pub(super) struct DraggedCommits {
+    ids: Vec<String>,
+    label: SharedString,
+}
+
+impl Render for DraggedCommits {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .bg(cx.theme().foreground)
+            .text_color(cx.theme().background)
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(self.label.clone())
+    }
+}
+
+/// Where commits dropped onto another commit go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Landing {
+    Above,
+    Into,
+    Below,
+}
+
 /// One line of an action menu; `None` is a rule between groups.
 type MenuEntry = Option<(SharedString, Rc<dyn Fn(&mut GitDesk, &mut Window, &mut Context<GitDesk>)>)>;
+
+/// The entry that adds the commit before the oldest of `run` to History's selection, as a
+/// click with Shift held does. `run` is newest first.
+fn grow_entry(repo: &git::Snapshot, run: &[&git::Commit]) -> Option<MenuEntry> {
+    let (newest, oldest) = (run.first()?, run.last()?);
+    let [before] = oldest.parents.as_slice() else {
+        return None;
+    };
+    repo.commits.iter().any(|commit| commit.id == *before).then(|| {
+        let (from, to) = (newest.id.clone(), before.clone());
+        entry("Also select previous commit", move |app, w, cx| app.select_run(&from, &to, w, cx))
+    })
+}
+
+/// Entries that repeat `run`, given newest first, on each of the other local branches.
+/// shortcut: one entry for every branch, so a repository with dozens of them needs a
+/// branch picker here instead.
+fn pick_entries(repo: &git::Snapshot, run: &[&git::Commit]) -> Vec<MenuEntry> {
+    // A merge has no one change to repeat, and a branch is not left in the middle of an operation.
+    if repo.operation.is_some() || run.iter().any(|commit| commit.parents.len() > 1) {
+        return Vec::new();
+    }
+    let commits: Vec<_> = run.iter().rev().map(|commit| commit.id.clone()).collect();
+    repo.local
+        .iter()
+        .filter(|branch| **branch != repo.branch)
+        .map(|branch| {
+            let (branch, commits) = (branch.clone(), commits.clone());
+            entry(format!("Cherry-pick onto {branch}"), move |app, w, cx| {
+                app.pick_onto(branch.clone(), commits.clone(), w, cx)
+            })
+        })
+        .collect()
+}
 
 fn entry(
     label: impl Into<SharedString>,
@@ -322,9 +387,9 @@ pub fn step_focus(scope: &FocusHandle, back: bool, window: &mut Window, cx: &mut
     let mut first = None;
     loop {
         if back {
-            window.focus_prev();
+            window.focus_prev(cx);
         } else {
-            window.focus_next();
+            window.focus_next(cx);
         }
         let Some(focus) = window.focused(cx) else {
             break;
@@ -472,6 +537,18 @@ fn status_box(change: char, selected: bool, cx: &App) -> Div {
         .line_height(px(14.))
         .child(letter)
 }
+/// A file's bytes as a picture, when they begin as one of the kinds GitDesk draws.
+pub(super) fn picture(bytes: Vec<u8>) -> Option<std::sync::Arc<Image>> {
+    let format = match bytes.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => ImageFormat::Png,
+        [0xff, 0xd8, ..] => ImageFormat::Jpeg,
+        [b'G', b'I', b'F', b'8', ..] => ImageFormat::Gif,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageFormat::Webp,
+        [b'B', b'M', ..] => ImageFormat::Bmp,
+        _ => return None,
+    };
+    Some(std::sync::Arc::new(Image::from_bytes(format, bytes)))
+}
 /// Background of a diff line and the colour of its sign.
 fn diff_colors(prefix: char, cx: &App) -> (Hsla, Hsla) {
     let theme = cx.theme();
@@ -504,7 +581,6 @@ impl GitDesk {
         let open = self.menu == Some(id) && !self.busy;
         let trigger = Button::new(id)
             .named(label)
-            .custom(outline_style(cx))
             .h(px(34.))
             .disabled(self.busy)
             .child(row().gap_2().child(label).child(icons::glyph(
@@ -522,7 +598,7 @@ impl GitDesk {
                     app.close_menu(window, cx);
                 } else {
                     app.menu = Some(id);
-                    app.menu_focus.focus(window);
+                    app.menu_focus.focus(window, cx);
                     cx.notify();
                 }
             }));
@@ -563,6 +639,9 @@ impl GitDesk {
         let view = cx.weak_entity();
         Popover::new(id)
             .appearance(false)
+            // Opening hands focus to the list. Left to the popover, focus goes to a handle of
+            // its own, which reads as focus leaving the menu and closes it again.
+            .track_focus(&self.menu_focus)
             .open(open)
             .on_open_change(move |open, window, cx| {
                 let _ = view.update(cx, |app, cx| {
@@ -608,7 +687,7 @@ impl GitDesk {
                     .child(label),
             )
         } else {
-            button.custom(outline_style(cx)).label(label)
+            button.label(label)
         };
         button.on_click(cx.listener(move |app, _, window, cx| action(app, window, cx)))
     }
@@ -629,7 +708,7 @@ impl GitDesk {
             .named(label.clone())
             .tooltip(label.clone())
             .option(selected)
-            .custom(clear_style(selected, cx))
+            .map(|b| clear_style(b, selected, cx))
             .disabled(self.busy)
             .justify_start()
             .w_full()
@@ -749,20 +828,14 @@ impl GitDesk {
             // Screen readers hear which page is open, as they did with the tab strip.
             .selection(active)
             .tooltip(self.page_label(page))
-            .custom(
-                gpui_component::button::ButtonCustomVariant::new(cx)
-                    .color(if active {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().transparent
-                    })
-                    .foreground(if active { ink } else { quiet })
-                    .hover(hover)
-                    .active(hover),
-            )
+            .map(|b| {
+                let fill = if active { cx.theme().primary } else { cx.theme().transparent };
+                painted(b, fill, if active { ink } else { quiet }, hover, cx)
+            })
             .disabled(self.busy)
             .h(px(38.))
             .w(px(38.))
+            .p_0()
             .rounded(px(10.))
             .child(
                 icons::rail_icon(symbol, if active { ink } else { quiet }, 18.),
@@ -809,7 +882,6 @@ impl GitDesk {
             return bar.child(div().flex_1()).child(
                 Button::new(next.label())
                     .named(self.page_label(next))
-                    .custom(outline_style(cx))
                     .h(px(36.))
                     .px_4()
                     .rounded(px(18.))
@@ -832,7 +904,6 @@ impl GitDesk {
                 Button::new(format!("bar-{}", page.label()))
                     .named(format!("{}: {value}", page.label()))
                     .selection(self.page == page)
-                    .custom(on_bar(false, cx))
                     .when(self.page == page, |b| b.bg(cx.theme().muted))
                     .disabled(self.busy)
                     .h(px(36.))
@@ -896,7 +967,8 @@ impl GitDesk {
             tools = tools.child(
                 Button::new("sync")
                     .named(label.clone())
-                    .custom(on_bar(waiting, cx))
+                    // The border keeps the pill the size of its quiet, bordered state.
+                    .when(waiting, |b| b.primary().border_1())
                     .disabled(self.busy)
                     .h(px(36.))
                     .rounded(px(18.))
@@ -920,7 +992,6 @@ impl GitDesk {
         tools = tools.child(
             Button::new("repo-actions")
                 .named("Repository actions")
-                .custom(outline_style(cx))
                 .disabled(self.busy)
                 .h(px(36.))
                 .px_3()
@@ -1105,7 +1176,7 @@ impl GitDesk {
                                 cx,
                                 move |app, w, cx| app.change_clone_source(source, w, cx),
                             )
-                            .custom(list_style(on, cx))
+                            .map(|b| list_style(b, on, cx))
                             .selection(on)
                             .rounded(px(0.))
                             .h(px(32.))
@@ -1231,6 +1302,42 @@ impl GitDesk {
             return Some(contents);
         }
 
+        // What a new repository starts with, under its name and folder.
+        let starter = matches!(form, Form::NewRepository).then(|| {
+            let readme = self.starter.readme;
+            row()
+                .gap_2()
+                .child(
+                    Button::new("starter-readme")
+                        .named("Add a README")
+                        .checked(readme)
+                        .h(px(34.))
+                        .disabled(self.busy)
+                        .child(row().gap_2().child(checkbox(readme, false, cx)).child("Add a README"))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.starter.readme = !app.starter.readme;
+                            cx.notify();
+                        })),
+                )
+                .child(self.menu("starter-ignore", git::IGNORES[self.starter.ignore].1, cx, || {
+                    let choose = |(ix, (name, _, _)): (usize, &(&'static str, &str, &str))| {
+                        entry(*name, move |app, _, cx| {
+                            app.starter.ignore = ix;
+                            cx.notify();
+                        })
+                    };
+                    git::IGNORES.iter().enumerate().map(choose).collect()
+                }))
+                .child(self.menu("starter-license", git::LICENSES[self.starter.license].1, cx, || {
+                    let choose = |(ix, (name, _, _)): (usize, &(&'static str, &str, &str))| {
+                        entry(*name, move |app, _, cx| {
+                            app.starter.license = ix;
+                            cx.notify();
+                        })
+                    };
+                    git::LICENSES.iter().enumerate().map(choose).collect()
+                }))
+        });
         let (label, second) = form.fields();
         let mut form_row = row().items_end().gap_2().child(
             column()
@@ -1286,7 +1393,8 @@ impl GitDesk {
                             cx,
                             |app, w, cx| app.apply_form(w, cx),
                         )),
-                ),
+                )
+                .children(starter),
         )
     }
 
@@ -1839,7 +1947,7 @@ impl GitDesk {
                     .overflow_hidden()
                     .child(
                         uniform_list("working-files", count, render)
-                            .track_scroll(self.file_scroll.clone())
+                            .track_scroll(&self.file_scroll)
                             .size_full(),
                     )
                     .vertical_scrollbar(&self.file_scroll),
@@ -1914,20 +2022,28 @@ impl GitDesk {
                         panel.child(
                             div()
                                 .capture_action(|_: &IndentInline, window, cx| {
-                                    window.focus_next();
+                                    window.focus_next(cx);
                                     cx.stop_propagation();
                                 })
                                 .capture_action(|_: &OutdentInline, window, cx| {
-                                    window.focus_prev();
+                                    window.focus_prev(cx);
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    Input::new(&self.description, "Description")
-                                        .h(px(if expanded { 76. } else { 54. }))
-                                        .disabled(self.busy),
+                                    crate::accessibility::input(
+                                        Textarea::new(&self.description)
+                                            .bg(field_fill(self.busy, cx))
+                                            .h(px(if expanded { 76. } else { 54. }))
+                                            .disabled(self.busy),
+                                        self.description.clone(),
+                                        "Description".into(),
+                                        self.busy,
+                                        cx,
+                                    ),
                                 ),
                         )
                     })
+                    .children(self.compose_help(cx))
                     .when(expanded, |panel| {
                         panel
                             .when(self.show_coauthor, |panel| {
@@ -1947,7 +2063,7 @@ impl GitDesk {
                                         cx,
                                         |app, w, cx| {
                                             app.show_coauthor = true;
-                                            app.coauthor.focus_handle(cx).focus(w);
+                                            app.coauthor.focus_handle(cx).focus(w, cx);
                                             cx.notify();
                                         },
                                     )
@@ -1997,12 +2113,24 @@ impl GitDesk {
                                 cx,
                                 |app, w, cx| app.commit(true, w, cx),
                             ))
-                            .child(self.git_button(
+                            .child(self.action(
                                 "save-stash",
                                 "Stash changes",
-                                words(&["stash", "push", "--include-untracked"]),
-                                Some("Save the working changes to a stash?"),
+                                false,
+                                false,
                                 cx,
+                                |app, w, cx| {
+                                    app.ask(
+                                        "Save the working changes to a stash?",
+                                        "Check the selected repository and branch before continuing.",
+                                        "Continue",
+                                        w,
+                                        cx,
+                                        |app, w, cx| {
+                                            app.mutate("Running Git…", w, cx, |root| git::stash(root, None))
+                                        },
+                                    )
+                                },
                             ))
                             .child(self.action(
                                 "discard-all",
@@ -2015,24 +2143,43 @@ impl GitDesk {
                     )
                 })
                 .child(
-                    self.action(
-                        "commit-options",
-                        if expanded {
-                            "Fewer options"
-                        } else {
-                            "More options"
-                        },
-                        false,
-                        false,
-                        cx,
-                        |app, _, cx| {
-                            app.more_commit = !app.more_commit;
-                            cx.notify();
-                        },
-                    )
-                    .ghost()
-                    .small()
-                    .h(px(24.)),
+                    row()
+                        .flex_wrap()
+                        .child(
+                            self.action(
+                                "commit-options",
+                                if expanded {
+                                    "Fewer options"
+                                } else {
+                                    "More options"
+                                },
+                                false,
+                                false,
+                                cx,
+                                |app, _, cx| {
+                                    app.more_commit = !app.more_commit;
+                                    cx.notify();
+                                },
+                            )
+                            .ghost()
+                            .small()
+                            .h(px(24.)),
+                        )
+                        .when(self.claude_key, |options| {
+                            options.child(
+                                self.action(
+                                    "write-message",
+                                    "Write with Claude",
+                                    false,
+                                    staged_count == 0,
+                                    cx,
+                                    |app, w, cx| app.write_message(w, cx),
+                                )
+                                .ghost()
+                                .small()
+                                .h(px(24.)),
+                            )
+                        }),
                 );
         }
         let pane = sidebar(narrow, cx)
@@ -2508,38 +2655,7 @@ impl GitDesk {
             )
             .child(div().flex_1())
             .when(!one_sided && !file.has_conflict(), |bar| {
-                let view = |label: &'static str, on: bool, cx: &mut Context<Self>| {
-                    self.action(
-                        label.to_lowercase(),
-                        label,
-                        false,
-                        false,
-                        cx,
-                        move |app, _, cx| {
-                            if narrow {
-                                app.compact_split = on;
-                            } else {
-                                app.split = on;
-                            }
-                            cx.notify();
-                        },
-                    )
-                    .custom(list_style(split == on, cx))
-                    .selection(split == on)
-                    .rounded(px(0.))
-                    .h(px(32.))
-                };
-                bar.child(
-                    row()
-                        .gap_0()
-                        .flex_shrink_0()
-                        .border_1()
-                        .border_color(cx.theme().input)
-                        .rounded(px(3.))
-                        .overflow_hidden()
-                        .child(view("Unified", false, cx))
-                        .child(view("Split", true, cx)),
-                )
+                bar.child(self.split_toggle(split, narrow, cx))
             })
             .when(!file.has_conflict(), |bar| {
                 bar.child(
@@ -2558,6 +2674,16 @@ impl GitDesk {
                             app.select_file(whitespace_file.clone(), staged, w, cx);
                         },
                     )
+                    .ghost(),
+                )
+            })
+            .when(!one_sided && !file.has_conflict(), |bar| {
+                let file = file.clone();
+                bar.child(
+                    self.action("whole-file", self.context_label(), false, false, cx, move |app, w, cx| {
+                        app.whole_file = !app.whole_file;
+                        app.select_file(file.clone(), staged, w, cx);
+                    })
                     .ghost(),
                 )
             })
@@ -2606,6 +2732,17 @@ impl GitDesk {
                         });
                     },
                 ));
+            if self.claude_key {
+                let path = file.path.clone();
+                toolbar = toolbar.child(self.action(
+                    "suggest-resolution",
+                    "Resolve with Claude",
+                    false,
+                    false,
+                    cx,
+                    move |app, w, cx| app.suggest_resolution(path.clone(), w, cx),
+                ));
+            }
         }
         if self.details.conflict.is_some() {
             let rebasing = self.repo.as_ref().and_then(|repo| repo.operation) == Some("Rebase");
@@ -2722,20 +2859,7 @@ impl GitDesk {
         } else {
             ["Staged version", "Working copy"]
         };
-        let header = row()
-            .gap_0()
-            .h(px(26.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .children(labels.into_iter().map(|label| {
-                div()
-                    .w_1_2()
-                    .px_3()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(readable(format!("diff-side-{label}"), label))
-            }));
+        let header = side_labels(labels, cx);
         column()
             .flex_1()
             .min_h_0()
@@ -2757,6 +2881,44 @@ impl GitDesk {
             )
     }
 
+    /// What the button that widens or narrows a diff says it will do.
+    fn context_label(&self) -> &'static str {
+        if self.whole_file {
+            "Show changes only"
+        } else {
+            "Show whole file"
+        }
+    }
+
+    /// The choice between one column of changes and the two versions side by side. A wide
+    /// window and a narrow one each keep their own choice.
+    fn split_toggle(&self, split: bool, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let view = |label: &'static str, on: bool, cx: &mut Context<Self>| {
+            self.action(
+                label.to_lowercase(),
+                label,
+                false,
+                false,
+                cx,
+                move |app, _, cx| {
+                    if narrow {
+                        app.compact_split = on;
+                    } else {
+                        app.split = on;
+                    }
+                    cx.notify();
+                },
+            )
+            .map(|b| list_style(b, split == on, cx))
+            .selection(split == on)
+            .rounded(px(0.))
+            .h(px(32.))
+        };
+        segmented(cx)
+            .child(view("Unified", false, cx))
+            .child(view("Split", true, cx))
+    }
+
     fn patch_view(
         &self,
         key: &'static str,
@@ -2771,9 +2933,49 @@ impl GitDesk {
             .min_h_0()
             .font_family(cx.theme().mono_font_family.clone());
         if index.binary {
+            pane = pane.font_family(cx.theme().font_family.clone()).p_5();
+            let [before, after] = &self.details.images;
+            if before.is_some() || after.is_some() {
+                let both = before.is_some() && after.is_some();
+                let side = |label: &str, picture: &Option<std::sync::Arc<Image>>| {
+                    let picture = picture.clone()?;
+                    let size = plural(picture.bytes.len(), "byte", "bytes");
+                    let missing =
+                        || div().child("This picture could not be drawn.").into_any_element();
+                    Some(
+                        column()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap_2()
+                            .child(caption(format!("{label} \u{b7} {size}"), cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_center()
+                                    .p_3()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().muted)
+                                    .child(
+                                        img(picture)
+                                            .max_w_full()
+                                            .max_h(px(420.))
+                                            .with_fallback(missing),
+                                    ),
+                            ),
+                    )
+                };
+                return pane.overflow_y_scroll().child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap_4()
+                        .children(side(if both { "Before" } else { "Deleted" }, before))
+                        .children(side(if both { "After" } else { "Added" }, after)),
+                );
+            }
             return pane
-                .font_family(cx.theme().font_family.clone())
-                .p_5()
                 .gap_1()
                 .child(
                     div()
@@ -2938,6 +3140,7 @@ impl GitDesk {
                 line.to_owned(),
                 gutters,
                 other.filter(|other| *other != i).map(line_text),
+                index.lines[i].language,
                 cx,
             );
             if !can_stage {
@@ -3153,7 +3356,8 @@ impl GitDesk {
         }) {
             matches += 1;
             let entry = commit.clone();
-            let active = self.history_id.as_ref() == Some(&commit.id);
+            let active = self.history_id.as_ref() == Some(&commit.id)
+                || self.history_run.contains(&commit.id);
             let local = repo.unpushed.contains(&commit.id);
             let (ink, quiet) = row_inks(active, cx);
             let paper = if active {
@@ -3187,7 +3391,42 @@ impl GitDesk {
                         .border_color(ink)
                         .bg(if local { paper } else { ink }),
                 );
-            list = list.child(
+            // A commit in the selection drags the whole selection with it.
+            let dragged = if self.history_run.len() > 1 && self.history_run.contains(&commit.id) {
+                DraggedCommits {
+                    ids: self.history_run.clone(),
+                    label: plural(self.history_run.len(), "commit", "commits").into(),
+                }
+            } else {
+                DraggedCommits { ids: vec![commit.id.clone()], label: commit.subject.clone().into() }
+            };
+            let zones = cx.has_active_drag().then(|| {
+                let zone = |name: &str, landing: Landing| {
+                    let target = commit.id.clone();
+                    div()
+                        .id(SharedString::from(format!("drop-{name}-{ix}")))
+                        .w_full()
+                        .on_drop(cx.listener(move |app, dragged: &DraggedCommits, w, cx| {
+                            app.drop_commits(&dragged.ids, &target, landing, w, cx)
+                        }))
+                };
+                let edge = cx.theme().foreground;
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(zone("above", Landing::Above).h(px(STOP / 4.)).drag_over::<DraggedCommits>(move |style, _, _, _| {
+                        style.border_t_4().border_color(edge)
+                    }))
+                    .child(zone("into", Landing::Into).flex_1().drag_over::<DraggedCommits>(move |style, _, _, _| {
+                        style.border_2().border_color(edge)
+                    }))
+                    .child(zone("below", Landing::Below).h(px(STOP / 4.)).drag_over::<DraggedCommits>(move |style, _, _, _| {
+                        style.border_b_4().border_color(edge)
+                    }))
+            });
+            let button =
                 Button::new(format!("commit-{ix}"))
                     .tooltip(commit.subject.clone())
                     .named(if local {
@@ -3196,7 +3435,7 @@ impl GitDesk {
                         commit.subject.clone()
                     })
                     .option(active)
-                    .custom(list_style(active, cx))
+                    .map(|b| list_style(b, active, cx))
                     .disabled(self.busy)
                     .justify_start()
                     .w_full()
@@ -3224,6 +3463,9 @@ impl GitDesk {
                                             .gap_2()
                                             .text_size(px(12.))
                                             .text_color(quiet)
+                                            .children(self.avatars.get(&commit.id).map(|face| {
+                                                img(face.clone()).size(px(16.)).rounded_full().flex_shrink_0()
+                                            }))
                                             .child(div().flex_1().min_w_0().one_line().child(
                                                 if local {
                                                     format!(
@@ -3245,7 +3487,26 @@ impl GitDesk {
                                     ),
                             ),
                     )
-                    .on_click(cx.listener(move |app, _, w, cx| app.select_commit(&entry, w, cx))),
+                    .on_click(cx.listener(move |app, click: &ClickEvent, w, cx| {
+                        // With Shift, every commit from the selected one to this one is taken;
+                        // with Ctrl, this one is added to the selection or taken out of it.
+                        let from = app.history_id.clone().filter(|_| click.modifiers().shift);
+                        if app.bisect_bad.is_none() && click.modifiers().secondary(cx) {
+                            app.toggle_commit(&entry.id, w, cx);
+                            return;
+                        }
+                        match from.filter(|_| app.bisect_bad.is_none()) {
+                            Some(from) => app.select_run(&from, &entry.id, w, cx),
+                            None => app.select_commit(&entry, w, cx),
+                        }
+                    }));
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("commit-drag-{ix}")))
+                    .relative()
+                    .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .child(button)
+                    .children(zones),
             );
         }
         if matches == 0 {
@@ -3288,7 +3549,41 @@ impl GitDesk {
                     .min_w_0()
                     .overflow_hidden()
                     .child(list)
-                    .vertical_scrollbar(&self.commit_scroll),
+                    .vertical_scrollbar(&self.commit_scroll)
+                    // Over the list's foot, so that no row moves under the pointer.
+                    .children(cx.has_active_drag().then(|| {
+                let branches = repo.local.iter().filter(|branch| **branch != repo.branch);
+                row()
+                    .flex_wrap()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .px_3()
+                    .py_2()
+                    .bg(cx.theme().background)
+                    .border_t_1()
+                    .border_color(rule(cx))
+                    .child(caption("Cherry-pick onto", cx))
+                    .children(branches.take(8).enumerate().map(|(ix, branch)| {
+                        let edge = cx.theme().foreground;
+                        let name = branch.clone();
+                        div()
+                            .id(SharedString::from(format!("drop-branch-{ix}")))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_size(px(13.))
+                            .drag_over::<DraggedCommits>(move |style, _, _, _| style.border_2().border_color(edge))
+                            .on_drop(cx.listener(move |app, dragged: &DraggedCommits, w, cx| {
+                                let oldest_first = dragged.ids.iter().rev().cloned().collect();
+                                app.pick_onto(name.clone(), oldest_first, w, cx)
+                            }))
+                            .child(branch.clone())
+                    }))
+            })),
             )
             .child(
                 row()
@@ -3330,10 +3625,9 @@ impl GitDesk {
                             cx,
                             move |app, w, cx| app.select_commit_file(target.clone(), w, cx),
                         )
-                        .custom(list_style(
-                            app.details.commit_file.as_ref() == Some(path),
-                            cx,
-                        ))
+                        .map(|b| {
+                            list_style(b, app.details.commit_file.as_ref() == Some(path), cx)
+                        })
                         .justify_start()
                         .w_full(),
                     )
@@ -3351,12 +3645,57 @@ impl GitDesk {
                     self.details.commit_files.len(),
                     render_files,
                 )
-                .track_scroll(self.history_scroll.clone())
+                .track_scroll(&self.history_scroll)
                 .size_full(),
             )
             .vertical_scrollbar(&self.history_scroll);
+        // The commits selected together, while every one of them is still in the list.
+        let run: Option<Vec<_>> = self
+            .history_run
+            .iter()
+            .map(|id| repo.commits.iter().find(|commit| commit.id == *id))
+            .collect();
+        let run = run.filter(|run| run.len() > 1);
+        // Whether the selection is a run, shown as one change, or commits apart from each other.
+        let in_row = run.as_ref().is_some_and(|run| {
+            repo.run(&run[0].id, &run[run.len() - 1].id).as_ref() == Some(&self.history_run)
+        });
         let mut actions = row().gap_2();
-        if let Some(sha) = &self.history_id {
+        if let Some(run) = &run {
+            actions = actions.child(self.menu("commit-actions", "Commit actions", cx, || {
+                let ids = self.history_run.clone();
+                let count = ids.len();
+                let copy = ids.join("\n");
+                let mut menu = vec![entry("Copy commit SHAs", move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                })];
+                // Offered only when every one of them is still this branch's own to rewrite.
+                let (oldest, newer) = ids.split_last().expect("a selection of several");
+                if let Some(plan) = repo.squash_into(oldest, newer) {
+                    menu.push(entry(format!("Squash {count} commits into one"), move |app, w, cx| {
+                        let plan = plan.clone();
+                        app.ask(
+                            &format!("Combine these {count} commits into one?"),
+                            "This rewrites commits that are not pushed yet. Uncommitted work is kept.",
+                            "Continue",
+                            w,
+                            cx,
+                            move |app, w, cx| {
+                                app.undoable("squash");
+                                app.mutate("Rewriting commits…", w, cx, move |root| {
+                                    git::apply_rewrite(root, &plan)
+                                })
+                            },
+                        )
+                    }));
+                }
+                if in_row {
+                    menu.extend(grow_entry(repo, run));
+                }
+                menu.extend(pick_entries(repo, run));
+                menu
+            }));
+        } else if let Some(sha) = &self.history_id {
             let can_undo = repo
                 .commits
                 .first()
@@ -3403,6 +3742,55 @@ impl GitDesk {
                         app.confirm(prompt, args.clone(), w, cx)
                     }));
                 }
+                // Offered only for commits that are still this branch's own to rewrite.
+                for (label, rewrite, prompt) in [
+                    (
+                        "Squash into previous commit",
+                        git::Rewrite::Squash,
+                        "Combine this commit with the one before it?",
+                    ),
+                    ("Move up", git::Rewrite::Later, "Move this commit after the one above it?"),
+                    ("Move down", git::Rewrite::Earlier, "Move this commit before the one below it?"),
+                ] {
+                    let Some(plan) = repo.rewrite(sha, rewrite) else {
+                        continue;
+                    };
+                    let what = if label.starts_with("Squash") { "squash" } else { "move" };
+                    menu.push(entry(label, move |app, w, cx| {
+                        let plan = plan.clone();
+                        app.ask(
+                            prompt,
+                            "This rewrites commits that are not pushed yet. Uncommitted work is kept.",
+                            "Continue",
+                            w,
+                            cx,
+                            move |app, w, cx| {
+                                app.undoable(what);
+                                app.mutate("Rewriting commits…", w, cx, move |root| {
+                                    git::apply_rewrite(root, &plan)
+                                })
+                            },
+                        )
+                    }));
+                }
+                if let Some(commit) = repo.commits.iter().find(|commit| commit.id == *sha) {
+                    menu.extend(grow_entry(repo, &[commit]));
+                    menu.extend(pick_entries(repo, &[commit]));
+                }
+                for (name, _) in repo.tags.iter().filter(|(_, commit)| commit == sha) {
+                    let name = name.clone();
+                    menu.push(entry(format!("Delete tag {name}"), move |app, w, cx| {
+                        let args = words(&["tag", "--delete", "--", &name]);
+                        app.ask(
+                            &format!("Delete the tag {name}?"),
+                            "The tag is removed from this repository. A copy that was pushed stays on the remote.",
+                            "Delete tag",
+                            w,
+                            cx,
+                            move |app, w, cx| app.command(args, "Deleting tag…", w, cx),
+                        )
+                    }));
+                }
                 menu
             }));
         }
@@ -3430,7 +3818,7 @@ impl GitDesk {
                                 repo.tags
                                     .iter()
                                     .take(5)
-                                    .cloned()
+                                    .map(|(name, _)| name.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             ),
@@ -3445,6 +3833,14 @@ impl GitDesk {
             .find(|c| self.history_id.as_ref() == Some(&c.id))
         {
             let local = repo.unpushed.contains(&commit.id);
+            // Side by side when there is a diff to split, as on the Changes page.
+            let split = !self.details.patch.binary
+                && self.details.commit_file.is_some()
+                && if compact {
+                    self.compact_split
+                } else {
+                    self.split
+                };
             detail = detail
                 .child(
                     column()
@@ -3456,22 +3852,38 @@ impl GitDesk {
                         .px_5()
                         .py_3()
                         .gap_2()
-                        .child(heading(commit.subject.clone()))
+                        .child(heading(match &run {
+                            Some(run) => plural(run.len(), "commit", "commits"),
+                            None => commit.subject.clone(),
+                        }))
                         .child(
                             row()
                                 .flex_wrap()
                                 .gap_x_3()
+                                .children(self.avatars.get(&commit.id).filter(|_| run.is_none()).map(
+                                    |face| img(face.clone()).size(px(20.)).rounded_full().flex_shrink_0(),
+                                ))
                                 .child(caption(
-                                    format!("{} · {}", commit.author, commit.date),
+                                    match &run {
+                                        Some(run) if in_row => format!(
+                                            "{} to {} · shown as one change",
+                                            run[run.len() - 1].short,
+                                            run[0].short
+                                        ),
+                                        Some(_) => "Not one after another, so there is no one change to show".to_owned(),
+                                        None => format!("{} · {}", commit.author, commit.date),
+                                    },
                                     cx,
                                 ))
-                                .child(
-                                    div()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(12.))
-                                        .child(readable("commit-short", commit.short.clone())),
-                                )
-                                .when(!repo.upstream.is_empty(), |meta| {
+                                .when(run.is_none(), |meta| {
+                                    meta.child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(12.))
+                                            .child(readable("commit-short", commit.short.clone())),
+                                    )
+                                })
+                                .when(run.is_none() && !repo.upstream.is_empty(), |meta| {
                                     meta.child(
                                         row()
                                             .gap_1()
@@ -3504,6 +3916,18 @@ impl GitDesk {
                 )
                 .when_some(self.details.commit_file.as_ref(), |p, path| {
                     let count = self.details.commit_files.len();
+                    let toggle = (!self.details.patch.binary)
+                        .then(|| self.split_toggle(split, compact, cx));
+                    let context = (!self.details.patch.binary).then(|| {
+                        let path = path.clone();
+                        self.action("whole-file", self.context_label(), false, false, cx, move |app, w, cx| {
+                            app.whole_file = !app.whole_file;
+                            app.select_commit_file(path.clone(), w, cx);
+                        })
+                        .ghost()
+                        .small()
+                        .h(px(26.))
+                    });
                     p.child(
                         row()
                             .flex_shrink_0()
@@ -3538,13 +3962,35 @@ impl GitDesk {
                                     .small()
                                     .h(px(26.)),
                                 )
-                            }),
+                            })
+                            .children(context)
+                            .children(toggle),
                     )
                     .when(count > 1 && self.show_history_files, |pane| {
                         pane.child(changed_paths)
                     })
                 })
-                .child(self.patch_view("commit-patch", false, false, cx));
+                .when(split, |pane| {
+                    pane.child(side_labels(
+                        if run.is_some() {
+                            ["Before these commits", "After these commits"]
+                        } else {
+                            ["Before this commit", "This commit"]
+                        },
+                        cx,
+                    ))
+                })
+                .map(|pane| {
+                    if run.is_some() && !in_row {
+                        pane.child(empty(
+                            "Several separate commits",
+                            "Cherry-pick them, squash them, or drag them onto another commit or a branch. A diff is shown for commits that follow one another.",
+                            cx,
+                        ))
+                    } else {
+                        pane.child(self.patch_view("commit-patch", split, false, cx))
+                    }
+                });
         } else {
             detail = detail.child(empty(
                 "No commit selected",
@@ -3566,6 +4012,11 @@ impl GitDesk {
 
     fn branches(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
         let query = self.filter.read(cx).value().to_lowercase();
+        // The picked worktree, for as long as it is still one of the repository's.
+        let worktree = self
+            .worktree_selection
+            .as_ref()
+            .filter(|path| repo.worktrees.contains(path));
         let mut list = scroller("ref-list");
         let mut matched = false;
         for (remote, names) in [(false, &repo.local), (true, &repo.remote)] {
@@ -3589,7 +4040,10 @@ impl GitDesk {
             for (index, name) in names {
                 let branch = name.clone();
                 let active = self.branch_selection.as_ref().map_or(
-                    !remote && name == &repo.branch && self.stash_selection.is_none(),
+                    !remote
+                        && name == &repo.branch
+                        && self.stash_selection.is_none()
+                        && worktree.is_none(),
                     |(n, r)| n == name && *r == remote,
                 );
                 let (_, quiet) = row_inks(active, cx);
@@ -3603,6 +4057,7 @@ impl GitDesk {
                     cx,
                     move |app, _, cx| {
                         app.stash_selection = None;
+                        app.worktree_selection = None;
                         app.branch_selection = Some((branch.clone(), remote));
                         app.details = Details::default();
                         cx.notify();
@@ -3641,21 +4096,23 @@ impl GitDesk {
                 cx,
             ));
             for (index, path) in repo.worktrees.iter().enumerate() {
-                let folder = PathBuf::from(path);
-                let name = folder
-                    .file_name()
-                    .unwrap_or(folder.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
+                let picked = path.clone();
+                let active = worktree == Some(path);
                 list = list.child(
-                    list_row(false, cx).child(div().flex_1().min_w_0().child(
+                    list_row(active, cx).child(div().flex_1().min_w_0().child(
                         self.row_action(
                             format!("worktree-{index}"),
-                            name,
+                            folder_name(path),
                             row_text(compact, 24. + 12.),
-                            false,
+                            active,
                             cx,
-                            move |app, w, cx| app.open(folder.clone(), w, cx),
+                            move |app, _, cx| {
+                                app.worktree_selection = Some(picked.clone());
+                                app.stash_selection = None;
+                                app.branch_selection = None;
+                                app.details = Details::default();
+                                cx.notify();
+                            },
                         ),
                     )),
                 );
@@ -3679,6 +4136,7 @@ impl GitDesk {
                             move |app, w, cx| {
                                 let reference = stash.clone();
                                 app.stash_selection = Some(reference.clone());
+                                app.worktree_selection = None;
                                 app.branch_selection = None;
                                 app.inspect(subject.clone(), w, cx, move |root| {
                                     git::preview(
@@ -3750,8 +4208,11 @@ impl GitDesk {
                             cx,
                             |app, _, cx| {
                                 app.show_branch_tools = !app.show_branch_tools;
-                                if !app.show_branch_tools && app.stash_selection.take().is_some() {
-                                    app.details = Details::default();
+                                if !app.show_branch_tools {
+                                    app.worktree_selection = None;
+                                    if app.stash_selection.take().is_some() {
+                                        app.details = Details::default();
+                                    }
                                 }
                                 cx.notify();
                             },
@@ -3760,7 +4221,78 @@ impl GitDesk {
                     ),
             );
         let mut detail = column().flex_1().min_w_0().min_h_0().overflow_hidden();
-        if let Some(reference) = &self.stash_selection {
+        if let Some(path) = worktree {
+            let folder = PathBuf::from(path);
+            // Git lists the repository's own folder first. It is not a worktree to move or
+            // remove, and neither is the one this window has open.
+            let main = repo.worktrees.first() == Some(path);
+            let open = folder == repo.root;
+            let (renamed, removed) = (path.clone(), words(&["worktree", "remove", "--", path]));
+            detail = detail.child(
+                column()
+                    .flex_shrink_0()
+                    .px_5()
+                    .pt_3()
+                    .pb_3()
+                    .gap_2()
+                    .child(title(folder_name(path), compact))
+                    .child(caption(
+                        format!(
+                            "{} \u{b7} {path}",
+                            match (open, main) {
+                                (true, _) => "Open in this window",
+                                (_, true) => "The repository's own folder",
+                                _ => "Linked worktree",
+                            }
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.action(
+                                "open-worktree",
+                                "Open worktree",
+                                true,
+                                open,
+                                cx,
+                                move |app, w, cx| app.open(folder.clone(), w, cx),
+                            ))
+                            .child(self.action(
+                                "rename-worktree",
+                                "Rename…",
+                                false,
+                                open || main,
+                                cx,
+                                move |app, w, cx| {
+                                    app.open_form(Form::RenameWorktree(renamed.clone()), w, cx)
+                                },
+                            ))
+                            .child(self.action(
+                                "delete-worktree",
+                                "Delete worktree",
+                                false,
+                                open || main,
+                                cx,
+                                move |app, w, cx| {
+                                    let removed = removed.clone();
+                                    app.ask(
+                                        "Delete this worktree?",
+                                        "Its folder is removed. The branch and its commits stay in the repository.",
+                                        "Delete worktree",
+                                        w,
+                                        cx,
+                                        move |app, w, cx| {
+                                            app.worktree_selection = None;
+                                            app.command(removed, "Deleting worktree…", w, cx)
+                                        },
+                                    )
+                                },
+                            )),
+                    ),
+            );
+        } else if let Some(reference) = &self.stash_selection {
             detail = detail.child(
                 column()
                     .flex_shrink_0()
@@ -3817,11 +4349,16 @@ impl GitDesk {
                 } else {
                     words(&["switch", "--", &name])
                 };
+                let target = name.clone();
                 lead = lead
-                    .child(
-                        self.git_button("switch", "Switch to this branch", switch, None, cx)
-                            .primary(),
-                    )
+                    .child(self.action(
+                        "switch",
+                        "Switch to this branch",
+                        true,
+                        false,
+                        cx,
+                        move |app, w, cx| app.switch_branch(switch.clone(), target.clone(), w, cx),
+                    ))
                     .child(self.action(
                         "compare",
                         "Compare branches",
@@ -3839,15 +4376,15 @@ impl GitDesk {
                             });
                         },
                     ));
+                let merge = |key: &'static str, label: &'static str, squash, cx: &mut Context<Self>| {
+                    let branch = name.clone();
+                    self.action(key, label, false, false, cx, move |app, w, cx| {
+                        app.merge_branch(branch.clone(), squash, w, cx)
+                    })
+                };
                 combine = Some(
                     row()
-                        .child(self.git_button(
-                            "merge",
-                            "Merge into current",
-                            words(&["merge", "--no-edit", "--", &name]),
-                            Some("Merge the selected branch into the current branch?"),
-                            cx,
-                        ))
+                        .child(merge("merge", "Merge into current", false, cx))
                         .child(self.git_button(
                             "rebase",
                             "Rebase current onto this",
@@ -3855,15 +4392,7 @@ impl GitDesk {
                             Some("Rebase the current branch onto the selected branch?"),
                             cx,
                         ))
-                        .child(self.git_button(
-                            "squash",
-                            "Squash and merge",
-                            words(&["merge", "--squash", "--", &name]),
-                            Some(
-                                "Stage every change from the selected branch on the current branch? Commit them from Changes as one commit.",
-                            ),
-                            cx,
-                        )),
+                        .child(merge("squash", "Squash and merge", true, cx)),
                 );
             }
             let viewed = name.clone();
@@ -3999,10 +4528,11 @@ impl GitDesk {
                         )),
                 )
                 .child(self.patch_view("branch-patch", false, false, cx));
-        } else if self
-            .branch_selection
-            .as_ref()
-            .is_none_or(|(name, _)| *name == repo.branch)
+        } else if worktree.is_none()
+            && self
+                .branch_selection
+                .as_ref()
+                .is_none_or(|(name, _)| *name == repo.branch)
         {
             if let Some(commit) = repo.commits.first() {
                 let local = repo.unpushed.contains(&commit.id);
@@ -4195,7 +4725,7 @@ impl GitDesk {
                         Button::new(format!("pr-{}", pr.number))
                             .named(format!("#{} {}", pr.number, pr.title))
                             .option(selected)
-                            .custom(list_style(selected, cx))
+                            .map(|b| list_style(b, selected, cx))
                             .w_full()
                             .h(px(52.))
                             .px_3()
@@ -4493,6 +5023,65 @@ impl GitDesk {
         div().flex().flex_1().min_h_0().child(sidebar).child(detail)
     }
 
+    /// Suggestions for the `:emoji:`, `@mention` or `#issue` being typed in the commit field
+    /// last used, and fixes for the words the spell checker does not know.
+    fn compose_help(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let description = self.composing_description;
+        let (text, cursor) = if description {
+            let field = self.description.read(cx);
+            (field.value().to_string(), field.cursor())
+        } else {
+            let field = self.message.read(cx);
+            (field.value().to_string(), field.cursor())
+        };
+        let mut buttons = Vec::new();
+        let loaded = self.github_slug().is_some_and(|slug| slug == self.helpers.slug);
+        if let Some((start, sign, query)) = compose::token(&text, cursor).filter(|_| loaded) {
+            let was = text[start..cursor].to_owned();
+            for (index, (label, put)) in compose::suggest(sign, query, &self.helpers).into_iter().enumerate() {
+                let was = was.clone();
+                buttons.push(
+                    self.action(format!("suggest-{index}"), label, false, false, cx, move |app, window, cx| {
+                        app.put(description, start..cursor, &was, &put, window, cx)
+                    })
+                    .small(),
+                );
+            }
+        }
+        // A fix applies only while its word is still where it was found.
+        let summary = self.message.read(cx).value().to_string();
+        let body = self.description.read(cx).value().to_string();
+        let current = self.spelling.iter().filter(|(description, word)| {
+            let text = if *description { &body } else { &summary };
+            text.get(word.range.clone()) == Some(word.word.as_str())
+        });
+        let mut unknown = Vec::new();
+        for (index, (description, word)) in current.take(4).enumerate() {
+            let Some(fix) = &word.suggestion else {
+                unknown.push(word.word.clone());
+                continue;
+            };
+            let (description, range, was, fix) = (*description, word.range.clone(), word.word.clone(), fix.clone());
+            buttons.push(
+                self.action(format!("spelling-{index}"), format!("{was} → {fix}"), false, false, cx, move |app, window, cx| {
+                    app.put(description, range.clone(), &was, &fix, window, cx)
+                })
+                .small(),
+            );
+        }
+        if buttons.is_empty() && unknown.is_empty() {
+            return None;
+        }
+        Some(
+            row()
+                .flex_wrap()
+                .children(buttons)
+                .when(!unknown.is_empty(), |row| {
+                    row.child(caption(format!("Not in the dictionary: {}", unknown.join(", ")), cx))
+                }),
+        )
+    }
+
     pub(super) fn inspect_pr_checks(
         &mut self,
         pr: &github::PullRequest,
@@ -4601,7 +5190,7 @@ impl GitDesk {
                     Button::new(format!("settings-{label}"))
                         .named(label)
                         .selection(selected)
-                        .custom(clear_style(selected, cx))
+                        .map(|b| clear_style(b, selected, cx))
                         .disabled(self.busy)
                         .w_full()
                         .h(px(ROW))
@@ -4655,7 +5244,7 @@ impl GitDesk {
                 let mut actions = row().flex_wrap().gap_2();
                 if let Some(tag) = available {
                     let notes = format!("{}/tag/{tag}", update::RELEASES);
-                    if cfg!(windows) {
+                    if update::INSTALLS {
                         actions = actions.child(self.action(
                             "install-update",
                             "Download and install",
@@ -4667,12 +5256,12 @@ impl GitDesk {
                     }
                     actions = actions.child(self.action(
                         "release-notes",
-                        if cfg!(windows) {
+                        if update::INSTALLS {
                             "Release notes"
                         } else {
                             "Open download page"
                         },
-                        !cfg!(windows),
+                        !update::INSTALLS,
                         false,
                         cx,
                         move |_, _, cx| cx.open_url(&notes),
@@ -4709,7 +5298,9 @@ impl GitDesk {
                         setting(
                             "Source",
                             column().child(caption(
-                                if cfg!(windows) {
+                                if cfg!(target_os = "macos") {
+                                    "Updates come from GitHub Releases. Each download is checked against the release checksums, and against its Sigstore signature when GitHub CLI is signed in. macOS asks for an administrator's password to install it."
+                                } else if cfg!(windows) {
                                     "Updates come from GitHub Releases. Each download is checked against the release checksums, and against its Sigstore signature when GitHub CLI is signed in."
                                 } else {
                                     "Updates come from GitHub Releases. Download the package for your system from the release page."
@@ -4733,7 +5324,7 @@ impl GitDesk {
                             cx,
                             move |app, w, cx| app.set_appearance(theme, w, cx),
                         )
-                        .custom(list_style(on, cx))
+                        .map(|b| list_style(b, on, cx))
                         .selection(on)
                         .rounded(px(0.))
                         .h(px(32.))
@@ -4756,7 +5347,7 @@ impl GitDesk {
                             cx,
                             move |app, w, cx| app.set_text_size(percent, w, cx),
                         )
-                        .custom(list_style(on, cx))
+                        .map(|b| list_style(b, on, cx))
                         .selection(on)
                         .rounded(px(0.))
                         .h(px(32.))
@@ -5063,6 +5654,97 @@ impl GitDesk {
                                 ))),
                         ),
                         setting(
+                            "Claude",
+                            column()
+                                .child(readable(
+                                    "claude-key",
+                                    if self.claude_key {
+                                        "An Anthropic API key is saved in Git's credential helper."
+                                    } else {
+                                        "No API key is saved, so nothing here uses Claude."
+                                    },
+                                ))
+                                .child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(self.action(
+                                            "claude-key-add",
+                                            if self.claude_key {
+                                                "Replace key…"
+                                            } else {
+                                                "Add API key…"
+                                            },
+                                            false,
+                                            false,
+                                            cx,
+                                            |app, w, cx| app.open_form(Form::ClaudeKey, w, cx),
+                                        ))
+                                        .when(self.claude_key, |keys| {
+                                            keys.child(self.action(
+                                                "claude-key-remove",
+                                                "Remove key",
+                                                false,
+                                                false,
+                                                cx,
+                                                |app, w, cx| app.forget_claude_key(w, cx),
+                                            ))
+                                        }),
+                                )
+                                .child(caption(
+                                    "With a key, Claude can write a commit message from the staged changes and suggest how to resolve a conflicted file. Those changes, or that file, go to Anthropic when you ask and at no other time. Requests are billed to the key's account.",
+                                    cx,
+                                )),
+                        ),
+                        setting(
+                            "Notifications",
+                            column()
+                                .child(readable(
+                                    "notifications-state",
+                                    if self.notifications {
+                                        "GitDesk tells you when checks fail on your open pull requests, and when someone reviews them."
+                                    } else {
+                                        "Notifications are off."
+                                    },
+                                ))
+                                .child(row().child(self.action(
+                                    "notifications-toggle",
+                                    if self.notifications { "Turn off notifications" } else { "Turn on notifications" },
+                                    false,
+                                    false,
+                                    cx,
+                                    |app, _, cx| app.set_notifications(!app.notifications, cx),
+                                )))
+                                .child(caption(
+                                    "GitDesk looks every two minutes at the github.com repository open in it, while you are signed in. With GitDesk in front, the news goes to the status bar instead.",
+                                    cx,
+                                )),
+                        ),
+                        setting(
+                            "GitHub links",
+                            column()
+                                .child(readable(
+                                    "links-state",
+                                    match self.links_caught {
+                                        None => "Checking which program opens these links…",
+                                        Some(true) => "GitDesk opens the Open with GitHub Desktop links on github.com.",
+                                        Some(false) => "GitDesk does not open the Open with GitHub Desktop links on github.com.",
+                                    },
+                                ))
+                                .child(row().child(match self.links_caught {
+                                    Some(true) => self.action("links-release", "Stop opening them in GitDesk", false, false, cx, |app, _, cx| {
+                                        app.set_links(false, cx)
+                                    }),
+                                    _ => self.action("links-catch", "Open them in GitDesk", false, self.links_caught.is_none(), cx, |app, _, cx| {
+                                        app.set_links(true, cx)
+                                    }),
+                                }))
+                                .child(caption(
+                                    "A link to a repository you have opens it, and one to a repository you have not fills in the clone form. GitHub Desktop takes these links back each time it starts, and GitDesk takes them again each time it starts while this is on. Stopping hands them back to the program that had them before.",
+                                    cx,
+                                )),
+                        ),
+                        setting(
                             "Git LFS",
                             column().child(row().child(self.action(
                                 "lfs-version",
@@ -5192,11 +5874,17 @@ impl Render for GitDesk {
                         },
                     )),
             )
+            .children(self.undo_offer().map(|what| {
+                self.action("undo-move", format!("Undo {what}"), false, false, cx, |app, w, cx| {
+                    app.undo_move(w, cx)
+                })
+                .small()
+                    .h(px(22.))
+            }))
             .children(self.transfer_meter(cx))
             // A fetch, pull, push or clone waits on the network for as long as it takes.
             .children(self.meter.is_some().then(|| {
                 Button::new("cancel-transfer")
-                    .custom(outline_style(cx))
                     .label("Cancel")
                     // Named in full: a dialog on screen has a Cancel of its own.
                     .named("Cancel transfer")
@@ -5222,11 +5910,14 @@ impl Render for GitDesk {
         // Keys need a focused element inside the window to reach Tab and the shortcuts. When
         // the focused control has gone, the window itself takes focus.
         if window.focused(cx).is_none() {
-            self.window_focus.focus(window);
+            self.window_focus.focus(window, cx);
         }
         let mut layout = div()
             .id("window")
             .track_focus(&self.window_focus)
+            .on_drop(cx.listener(|app, dropped: &ExternalPaths, window, cx| {
+                app.open_dropped(dropped.paths(), window, cx)
+            }))
             .capture_any_mouse_down(|_, window, cx| {
                 if cx.global::<KeyboardFocus>().0 {
                     cx.set_global(KeyboardFocus(false));
@@ -5359,6 +6050,7 @@ impl Render for GitDesk {
                         .child(caption(confirm.detail.clone(), cx).text_size(px(14.)).line_height(px(20.)))
                         .child(
                             row()
+                                .flex_wrap()
                                 .justify_end()
                                 .pt_2()
                                 .child(self.action(
@@ -5369,6 +6061,11 @@ impl Render for GitDesk {
                                     cx,
                                     |app, w, cx| app.answer(false, w, cx),
                                 ))
+                                .children(confirm.other.as_ref().map(|(label, _)| {
+                                    self.action("confirm-other", label.clone(), false, false, cx, |app, w, cx| {
+                                        app.answer_other(w, cx)
+                                    })
+                                }))
                                 .child(self.action(
                                     "confirm-accept",
                                     confirm.accept.clone(),
@@ -5483,6 +6180,8 @@ pub(super) struct PatchIndex {
 struct PatchLine {
     bytes: std::ops::Range<usize>,
     hunk: Option<usize>,
+    /// What the line is written in, when it is a line of a file GitDesk can colour.
+    language: Option<&'static syntax::Language>,
     old: Option<u32>,
     new: Option<u32>,
 }
@@ -5496,6 +6195,7 @@ impl PatchIndex {
         let mut offset = 0;
         let (mut old, mut new) = (0u32, 0u32);
         let mut current = None;
+        let mut language = None;
         let mut files = 0;
         for (i, line) in preview.text.split_inclusive('\n').enumerate() {
             if i == git::PREVIEW_LINES {
@@ -5505,6 +6205,10 @@ impl PatchIndex {
             if line.starts_with("diff --git ") {
                 files += 1;
                 current = None;
+            }
+            if line.starts_with("diff --") {
+                // The line ends with the file's name, and only the end of a name is read.
+                language = syntax::language(line.trim_end().trim_end_matches('"'));
             }
             if line.starts_with("@@ ") && files > 0 {
                 current = Some(index.hunks.len());
@@ -5521,6 +6225,7 @@ impl PatchIndex {
             index.lines.push(PatchLine {
                 bytes: offset..offset + line.len(),
                 hunk: current,
+                language: current.and(language),
                 old: a,
                 new: b,
             });
@@ -5644,6 +6349,7 @@ mod diff_tests {
         let preview = Preview {
             text: format!("{header}{first}{partial}"),
             truncated: true,
+            images: None,
         };
         let index = PatchIndex::new(&preview);
         assert_eq!(
@@ -5673,10 +6379,16 @@ mod diff_tests {
 }
 
 fn diff_row(line: String, gutters: &[Option<u32>], cx: &App) -> Div {
-    diff_row_pair(line, gutters, None, cx)
+    diff_row_pair(line, gutters, None, None, cx)
 }
 
-fn diff_row_pair(line: String, gutters: &[Option<u32>], paired: Option<&str>, cx: &App) -> Div {
+fn diff_row_pair(
+    line: String,
+    gutters: &[Option<u32>],
+    paired: Option<&str>,
+    language: Option<&syntax::Language>,
+    cx: &App,
+) -> Div {
     let line = line.replace('\t', "    ");
     let mut highlight = None;
     if let Some(other) = paired {
@@ -5711,8 +6423,25 @@ fn diff_row_pair(line: String, gutters: &[Option<u32>], paired: Option<&str>, cx
             .text_color(cx.theme().muted_foreground)
             .child(value.map(|value| value.to_string()).unwrap_or_default())
     };
+    // Past the sign, the line is code.
+    let dark = usize::from(cx.theme().is_dark());
+    let code = language
+        .filter(|_| matches!(prefix, ' ' | '+' | '-'))
+        .and_then(|language| Some(syntax::tokens(line.get(1..)?, language)))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(range, token)| {
+            let color = match token {
+                syntax::Token::Comment => cx.theme().muted_foreground,
+                syntax::Token::String => rgb(STRING[dark]).into(),
+                syntax::Token::Number => rgb(NUMBER[dark]).into(),
+                syntax::Token::Keyword => rgb(KEYWORD[dark]).into(),
+            };
+            (range.start + 1..range.end + 1, HighlightStyle::color(color))
+        })
+        .collect::<Vec<_>>();
     let line: SharedString = line.into();
-    // The sign carries the colour; the code stays in the ink so it reads as code.
+    // The sign carries the colour of the change; the code keeps its own.
     let marked = matches!(prefix, '+' | '-').then(|| {
         (
             0..1,
@@ -5723,18 +6452,18 @@ fn diff_row_pair(line: String, gutters: &[Option<u32>], paired: Option<&str>, cx
             },
         )
     });
-    let content = StyledText::new(line.clone()).with_highlights(marked.into_iter().chain(
-        highlight.into_iter().map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    background_color: Some(sign.opacity(0.26)),
-                    font_weight: Some(FontWeight::BOLD),
-                    ..Default::default()
-                },
-            )
-        }),
-    ));
+    let changed = marked.into_iter().chain(highlight.into_iter().map(|range| {
+        (
+            range,
+            HighlightStyle {
+                background_color: Some(sign.opacity(0.26)),
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        )
+    }));
+    let content =
+        StyledText::new(line.clone()).with_highlights(combine_highlights(changed, code));
     let content =
         crate::accessibility::label(content, format!("diff-line-{gutters:?}").into(), line);
     row()

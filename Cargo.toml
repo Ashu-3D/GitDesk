@@ -10,8 +10,11 @@ publish = false
 [dependencies]
 accesskit = "0.25.2"
 async-channel = "2"
-gpui = "=0.2.2"
-gpui-component = "0.5"
+# GPUI is the `gpui-pre` snapshot of Zed's current GPUI, pinned to the one gpui-component was
+# built against. Bump the three together.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+gpui-component = "=0.11.0"
 raw-window-handle = "0.6"
 serde_json = "1"
 
@@ -24,7 +27,7 @@ accesskit_unix = "0.24.1"
 
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = "0.35.2"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 debug = 0
@@ -32,7 +35,3 @@ incremental = false
 
 [profile.release]
 strip = "debuginfo"
-
-# zed-async-tar still requires xattr 0.2, which uses a removed Linux libc constant.
-[patch.crates-io]
-xattr = { path = "compat/xattr" }
