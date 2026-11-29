@@ -22,8 +22,8 @@ fn scaled(pixels: f32, cx: &App) -> Pixels {
     cx.theme().font_size * (pixels / BASE_TEXT)
 }
 
-/// The condensed face: headings and the fields of the label bar.
-const DISPLAY: &str = "Barlow Condensed";
+/// The display face: headings and the fields of the top bar.
+const DISPLAY: &str = "Archivo";
 /// Height of one row in every list.
 const ROW: f32 = 35.;
 /// Text size and row height of code in a diff.
@@ -123,6 +123,22 @@ fn list_style(selected: bool, cx: &App) -> gpui_component::button::ButtonCustomV
         .hover(hover)
         .active(hover)
 }
+/// A pill on the top bar: quiet by default, or teal when it is the next action.
+fn on_bar(inverted: bool, cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    let theme = cx.theme();
+    let (fill, ink, hover) = if inverted {
+        (theme.primary, theme.primary_foreground, theme.primary_hover)
+    } else {
+        (theme.transparent, theme.foreground, theme.accent)
+    };
+    gpui_component::button::ButtonCustomVariant::new(cx)
+        .color(fill)
+        .foreground(ink)
+        .border(if inverted { fill } else { theme.input })
+        .hover(hover)
+        .active(hover)
+}
+
 /// A bordered button on a pane: the quiet partner of the orange primary action.
 fn outline_style(cx: &App) -> gpui_component::button::ButtonCustomVariant {
     gpui_component::button::ButtonCustomVariant::new(cx)
@@ -250,18 +266,6 @@ fn checkbox(checked: bool, selected: bool, cx: &App) -> Div {
         .border_color(ink)
         .bg(if checked { ink } else { paper })
         .when(checked, |d| d.child(icons::glyph(icons::Glyph::Check, paper)))
-}
-/// A count beside a tab or a heading.
-fn tally(value: impl Into<SharedString>, ink: Hsla, cx: &App) -> Div {
-    div()
-        .px(px(5.))
-        .rounded(px(2.))
-        .border_1()
-        .border_color(ink)
-        .font_family(cx.theme().mono_font_family.clone())
-        .text_size(px(11.))
-        .line_height(px(15.))
-        .child(value.into())
 }
 /// Lines added and removed, in the two colours that mean only that.
 fn line_counts(lines: git::LineCount, selected: bool, cx: &App) -> Div {
@@ -396,6 +400,14 @@ fn file_menu(
             cx.write_to_clipboard(ClipboardItem::new_string(native(&text)));
         }));
     }
+    let blame_path = path.clone();
+    menu.push(None);
+    menu.push(entry("Show blame", move |app, w, cx| {
+        let path = blame_path.clone();
+        app.inspect(format!("Blame · {path}"), w, cx, move |root| {
+            git::blame(root, &path).map(String::from)
+        });
+    }));
     let reveal = path.clone();
     menu.push(None);
     menu.push(entry("Show in file manager", move |app, w, cx| {
@@ -687,99 +699,100 @@ impl GitDesk {
             )
     }
 
-    /// The tab strip under the label bar. The open page is the inverted tab.
-    fn navigation(&self, cx: &mut Context<Self>) -> Div {
-        let mut tabs = div()
-            .flex()
-            .h(px(42.))
+    /// The icon rail beside the work: every page as a drawn icon, ink in both themes. The
+    /// open page is a teal square.
+    fn rail(&self, cx: &mut Context<Self>) -> Div {
+        let mut rail = column()
+            .w(px(56.))
             .flex_shrink_0()
-            .border_b_2()
-            .border_color(rule(cx));
-        for page in [
-            Page::Changes,
-            Page::History,
-            Page::Branches,
-            Page::PullRequests,
-            Page::Settings,
-        ] {
-            if page == Page::Settings {
-                tabs = tabs.child(div().flex_1());
-            }
-            let active = self.page == page;
-            let (ink, _) = row_inks(active, cx);
-            let count = match page {
-                Page::Changes => self.repo.as_ref().map(|repo| repo.files.entries.len()),
-                Page::PullRequests => self
-                    .pull_requests
-                    .as_ref()
-                    .and_then(|loaded| loaded.as_ref().ok())
-                    .map(Vec::len),
-                _ => None,
-            }
-            .filter(|count| *count > 0);
-            tabs = tabs.child(
-                Button::new(format!("tab-{}", page.label()))
-                    .named(self.page_label(page))
-                    .selection(active)
-                    .custom(list_style(active, cx))
-                    .h(px(40.))
-                    .px_5()
-                    .rounded(px(0.))
-                    .disabled(self.busy)
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .child(self.page_label(page)),
-                            )
-                            .children(count.map(|count| tally(grouped_count(count), ink, cx))),
-                    )
-                    .on_click(cx.listener(move |app, _, w, cx| app.navigate(page, w, cx))),
+            .items_center()
+            .pt_2()
+            .gap_1()
+            .bg(rgb(RAIL))
+            .child(
+                div()
+                    .size(px(38.))
+                    .mb_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .bg(cx.theme().primary)
+                    .child(icons::glyph(icons::Glyph::Check, cx.theme().primary_foreground)),
             );
+        for (page, symbol) in [
+            (Page::Repositories, "icons/folder.svg"),
+            (Page::Changes, "icons/file-text.svg"),
+            (Page::History, "icons/clock.svg"),
+            (Page::Branches, "icons/git-branch.svg"),
+            (Page::PullRequests, "icons/git-pull-request.svg"),
+        ] {
+            rail = rail.child(self.rail_button(page, symbol, cx));
         }
-        tabs
+        rail.child(div().flex_1())
+            .child(self.rail_button(Page::Settings, "icons/settings.svg", cx))
     }
 
-    /// The label bar: where the work comes from, the branch that carries it, and where it goes.
-    /// It is black in both themes.
-    fn toolbar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let ground = BAR[usize::from(cx.theme().is_dark())];
-        // A control drawn on the bar. An inverted one is the white button the eye lands on.
-        let on_bar = |inverted: bool, cx: &App| {
-            let (fill, ink, hover) = if inverted {
-                (BAR_INK, BAR[0], BAR_INK_HOVER)
-            } else {
-                (ground, BAR_INK, BAR_HOVER)
-            };
-            gpui_component::button::ButtonCustomVariant::new(cx)
-                .color(rgb(fill).into())
-                .foreground(rgb(ink).into())
-                .hover(rgb(hover).into())
-                .active(rgb(hover).into())
+    /// One page as a rail button. The name carries to screen readers and the tooltip.
+    fn rail_button(&self, page: Page, symbol: &'static str, cx: &mut Context<Self>) -> Button {
+        let active = self.page == page;
+        let quiet = rgb(RAIL_QUIET).into();
+        let ink = cx.theme().primary_foreground;
+        // The open page stays teal under the pointer: its ink would vanish on the rail's hover.
+        let hover = if active {
+            cx.theme().primary_hover
+        } else {
+            rgb(RAIL_HOVER).into()
         };
+        Button::new(format!("rail-{}", page.label()))
+            .named(self.page_label(page))
+            // Screen readers hear which page is open, as they did with the tab strip.
+            .selection(active)
+            .tooltip(self.page_label(page))
+            .custom(
+                gpui_component::button::ButtonCustomVariant::new(cx)
+                    .color(if active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .foreground(if active { ink } else { quiet })
+                    .hover(hover)
+                    .active(hover),
+            )
+            .disabled(self.busy)
+            .h(px(38.))
+            .w(px(38.))
+            .rounded(px(10.))
+            .child(
+                icons::rail_icon(symbol, if active { ink } else { quiet }, 18.),
+            )
+            .on_click(cx.listener(move |app, _, w, cx| app.navigate(page, w, cx)))
+    }
+
+    /// The top bar over the work: where the work comes from, the branch that carries it, and
+    /// where it goes, then the sync tools at the right. Sits on the paper under a 2px rule.
+    fn toolbar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
-            .h(px(68.))
+            .items_center()
+            .gap_1()
+            .h(px(52.))
             .flex_shrink_0()
-            .bg(rgb(ground))
-            .text_color(rgb(BAR_INK))
-            .when(cx.theme().is_dark(), |bar| {
-                bar.border_b_1().border_color(rgb(BAR_LINE))
-            })
+            .px_2()
+            .gap_2()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .border_b_2()
+            .border_color(rule(cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .px_5()
+                    .px_4()
                     .font_family(DISPLAY)
-                    .text_size(px(28.))
+                    .text_size(px(20.))
                     .font_weight(FontWeight::BOLD)
                     .child("GitDesk"),
             );
@@ -788,53 +801,22 @@ impl GitDesk {
             return bar;
         }
         let Some(repo) = &self.repo else {
-            let next = if self.page == Page::Settings {
-                Page::Repositories
-            } else {
+            let next = if self.page == Page::Repositories {
                 Page::Settings
+            } else {
+                Page::Repositories
             };
             return bar.child(div().flex_1()).child(
-                row().pr_4().child(
-                    Button::new(next.label())
-                        .named(self.page_label(next))
-                        .custom(on_bar(false, cx))
-                        .h(px(36.))
-                        .px_3()
-                        .disabled(self.busy)
-                        .label(self.page_label(next))
-                        .on_click(cx.listener(move |app, _, w, cx| app.navigate(next, w, cx))),
-                ),
+                Button::new(next.label())
+                    .named(self.page_label(next))
+                    .custom(outline_style(cx))
+                    .h(px(36.))
+                    .px_4()
+                    .rounded(px(18.))
+                    .disabled(self.busy)
+                    .label(self.page_label(next))
+                    .on_click(cx.listener(move |app, _, w, cx| app.navigate(next, w, cx))),
             );
-        };
-        let field = |label: &'static str, value: String, opens: bool| {
-            column()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(BAR_QUIET))
-                        .child(label),
-                )
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .one_line()
-                                .font_family(DISPLAY)
-                                .text_size(px(26.))
-                                .line_height(px(28.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(value),
-                        )
-                        .when(opens, |r| {
-                            r.child(icons::glyph(icons::Glyph::Chevron, rgb(BAR_QUIET).into()))
-                        }),
-                )
         };
         let name = repo
             .root
@@ -842,42 +824,37 @@ impl GitDesk {
             .unwrap_or(repo.root.as_os_str())
             .to_string_lossy()
             .into_owned();
-        for (page, label, named, value) in [
-            (
-                Page::Repositories,
-                "FROM · REPOSITORY",
-                "Current repository",
-                name,
-            ),
-            (
-                Page::Branches,
-                "BRANCH",
-                "Current branch",
-                repo.branch.clone(),
-            ),
+        for (page, value) in [
+            (Page::Repositories, name),
+            (Page::Branches, repo.branch.clone()),
         ] {
-            bar = bar
-                .child(div().w(px(1.)).flex_shrink_0().bg(rgb(BAR_LINE)))
-                .child(
-                    Button::new(format!("bar-{named}"))
-                        .named(format!("{named}: {value}"))
-                        .selection(self.page == page)
-                        .custom(on_bar(false, cx))
-                        .when(self.page == page, |b| b.bg(rgb(BAR_HOVER)))
-                        .disabled(self.busy)
-                        .h(px(68.))
-                        .min_w(px(if compact { 130. } else { 200. }))
-                        .max_w(px(if compact { 200. } else { 300. }))
-                        .px_5()
-                        .rounded(px(0.))
-                        .justify_start()
-                        .child(field(label, value, true))
-                        .on_click(cx.listener(move |app, _, w, cx| app.navigate(page, w, cx))),
-                );
+            bar = bar.child(
+                Button::new(format!("bar-{}", page.label()))
+                    .named(format!("{}: {value}", page.label()))
+                    .selection(self.page == page)
+                    .custom(on_bar(false, cx))
+                    .when(self.page == page, |b| b.bg(cx.theme().muted))
+                    .disabled(self.busy)
+                    .h(px(36.))
+                    .min_w(px(if compact { 96. } else { 120. }))
+                    .max_w(px(280.))
+                    .px_4()
+                    .rounded(px(18.))
+                    .justify_start()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .one_line()
+                            .font_family(DISPLAY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value),
+                    )
+                    .on_click(cx.listener(move |app, _, w, cx| app.navigate(page, w, cx))),
+            );
         }
         let has_remote =
             repo.origin.is_some() || !repo.upstream.is_empty() || !repo.remote.is_empty();
-        bar = bar.child(div().w(px(1.)).flex_shrink_0().bg(rgb(BAR_LINE)));
+        bar = bar.child(div().flex_1());
         if !compact {
             let remote = if !repo.upstream.is_empty() {
                 repo.upstream.clone()
@@ -890,13 +867,16 @@ impl GitDesk {
                 div()
                     .flex()
                     .items_center()
-                    .px_5()
                     .min_w_0()
                     .max_w(px(300.))
-                    .child(field("TO · REMOTE", remote, false)),
+                    .px_2()
+                    .text_size(px(13.))
+                    .text_color(cx.theme().muted_foreground)
+                    .one_line()
+                    .child(remote),
             );
         }
-        let mut tools = row().gap_2().pr_4().flex_shrink_0();
+        let mut tools = row().gap_2().pr_2().flex_shrink_0();
         if has_remote {
             let (icon, label) = if repo.behind > 0 {
                 (
@@ -911,18 +891,23 @@ impl GitDesk {
             } else {
                 (icons::Glyph::Fetch, "Fetch remote".to_owned())
             };
-            // Commits waiting to move make this the white button; an idle fetch stays outlined.
+            // Commits waiting to move make this the teal button; an idle fetch stays quiet.
             let waiting = !matches!(icon, icons::Glyph::Fetch);
             tools = tools.child(
                 Button::new("sync")
                     .named(label.clone())
-                    .custom(on_bar(waiting, cx).border(rgb(BAR_INK).into()))
+                    .custom(on_bar(waiting, cx))
                     .disabled(self.busy)
                     .h(px(36.))
-                    .px_3()
+                    .rounded(px(18.))
+                    .px_4()
                     .child(icons::glyph(
                         icon,
-                        rgb(if waiting { BAR[0] } else { BAR_INK }).into(),
+                        if waiting {
+                            cx.theme().primary_foreground
+                        } else {
+                            cx.theme().foreground
+                        },
                     ))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                     .on_click(cx.listener(move |app, _, w, cx| match icon {
@@ -935,22 +920,23 @@ impl GitDesk {
         tools = tools.child(
             Button::new("repo-actions")
                 .named("Repository actions")
-                .custom(on_bar(false, cx))
+                .custom(outline_style(cx))
                 .disabled(self.busy)
                 .h(px(36.))
                 .px_3()
+                .rounded(px(18.))
                 .child(if compact {
                     "Actions"
                 } else {
                     "Repository actions"
                 })
-                .child(icons::glyph(icons::Glyph::Chevron, rgb(BAR_QUIET).into()))
+                .child(icons::glyph(icons::Glyph::Chevron, cx.theme().muted_foreground))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.show_repo_actions = !app.show_repo_actions;
                     cx.notify();
                 })),
         );
-        bar.child(div().flex_1()).child(tools)
+        bar.child(tools)
     }
 
     fn repository_actions(&self, cx: &mut Context<Self>) -> Div {
@@ -979,6 +965,7 @@ impl GitDesk {
             ("push", "Push commits"),
             ("force-push", "Force push…"),
             ("refresh", "Refresh local changes"),
+            ("undo-discard", "Restore last discarded changes…"),
             ("github", "View on GitHub"),
             ("editor", ""),
             ("terminal", "Open in terminal"),
@@ -1029,6 +1016,7 @@ impl GitDesk {
                             "push" => app.push(w, cx),
                             "force-push" => app.force_push(w, cx),
                             "refresh" => app.refresh(w, cx),
+                            "undo-discard" => app.restore_discard(w, cx),
                             "github" => app.view_on_github("", cx),
                             "terminal" => app.open_terminal(w, cx),
                             "files" => app.reveal(None, w, cx),
@@ -2086,6 +2074,64 @@ impl GitDesk {
         )
     }
 
+    /// The bisect search as a strip on the History page: what is being asked of the user, then
+    /// the answers. While the bad end has no good one yet, the list itself picks the good one.
+    fn bisect_banner(&self, repo: &git::Snapshot, cx: &mut Context<Self>) -> Div {
+        let abort = self.action(
+            "bisect-abort",
+            "Abort search",
+            false,
+            false,
+            cx,
+            |app, w, cx| app.bisect_abort(w, cx),
+        );
+        let strip = row()
+            .flex_wrap()
+            .px_5()
+            .py_2()
+            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted);
+        if let Some(bad) = &self.bisect_bad {
+            return strip
+                .child(readable(
+                    "bisect-picking",
+                    format!(
+                        "Bisecting: this walk starts at {}. Click the last commit that worked.",
+                        repo.commits
+                            .iter()
+                            .find(|c| c.id == *bad)
+                            .map(|c| c.subject.clone())
+                            .unwrap_or_else(|| bad.chars().take(12).collect()),
+                    ),
+                ))
+                .child(div().flex_1())
+                .child(abort);
+        }
+        let tested = repo
+            .commits
+            .first()
+            .map(|c| c.subject.clone())
+            .unwrap_or_default();
+        strip
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(readable(
+                "bisect-testing",
+                format!("Testing {tested}"),
+            )))
+            .child(caption("Does it work here?", cx))
+            .child(div().flex_1())
+            .children([
+                self.action("bisect-good", "Works here", true, false, cx, |app, w, cx| {
+                    app.bisect_mark(true, w, cx)
+                }),
+                self.action("bisect-bad", "Broken here", false, false, cx, |app, w, cx| {
+                    app.bisect_mark(false, w, cx)
+                }),
+                abort,
+            ])
+    }
+
     fn operation_actions(
         &self,
         operation: &str,
@@ -2094,6 +2140,16 @@ impl GitDesk {
     ) -> Div {
         let command = operation.to_lowercase();
         let cont = command.clone();
+        // A bisect has no --continue of its own: its steps are good, bad and reset.
+        if operation == "Bisect" {
+            return row().child(self.git_button(
+                "abort",
+                "End bisect",
+                vec!["bisect".into(), "reset".into()],
+                Some("End the bisect without a culprit and return to your branch?"),
+                cx,
+            ));
+        }
         let mut actions = row()
             .flex_wrap()
             .child(self.git_button(
@@ -2312,6 +2368,20 @@ impl GitDesk {
                             .justify_center()
                             .items_center()
                             .gap_3()
+                            .p_6()
+                            .child(
+                                div()
+                                    .size(px(44.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(12.))
+                                    .bg(cx.theme().primary)
+                                    .child(icons::glyph(
+                                        icons::Glyph::Check,
+                                        cx.theme().primary_foreground,
+                                    )),
+                            )
                             .child(heading("No local changes"))
                             .child(caption(
                                 "Edits you make in this folder will appear here.",
@@ -3292,6 +3362,7 @@ impl GitDesk {
                 .first()
                 .is_some_and(|c| c.id == *sha && !c.parents.is_empty())
                 && (repo.upstream.is_empty() || repo.ahead > 0);
+            let bisecting = repo.operation == Some("Bisect");
             actions = actions.child(self.menu("commit-actions", "Commit actions", cx, || {
                 let (copy, tag, branch, github) = (sha.clone(), sha.clone(), sha.clone(), sha.clone());
                 let mut menu = vec![
@@ -3308,6 +3379,16 @@ impl GitDesk {
                         app.view_on_github(&format!("/commit/{github}"), cx)
                     }),
                 ];
+                if !bisecting {
+                    let bisect = sha.clone();
+                    menu.push(entry("Find what broke (bisect)…", move |app, w, cx| {
+                        app.bisect_start(
+                            bisect.clone(),
+                            w,
+                            cx,
+                        )
+                    }));
+                }
                 for (label, args, prompt) in [
                     ("Checkout commit", words(&["switch", "--detach", sha]), "Check out this commit in detached HEAD?"),
                     ("Cherry-pick", words(&["cherry-pick", sha]), "Apply this commit to the current branch?"),
@@ -3327,6 +3408,9 @@ impl GitDesk {
         }
 
         let mut detail = column().flex_1().min_w_0().min_h_0().overflow_hidden();
+        if repo.operation == Some("Bisect") {
+            detail = detail.child(self.bisect_banner(repo, cx));
+        }
         if self.show_graph {
             detail = detail.child(
                 column()
@@ -5158,17 +5242,25 @@ impl Render for GitDesk {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                column()
+                div()
+                    .flex()
                     .flex_1()
+                    // Without it, one long unwrapped line makes the page wider than the window.
                     .min_w_0()
                     .min_h_0()
-                    .child(self.toolbar(window.viewport_size().width < scaled(1100., cx), cx))
-                    .when(self.repo.is_some() && !welcome, |body| {
-                        body.child(self.navigation(cx))
+                    .when(self.repo.is_some() && !welcome, |rail| {
+                        rail.child(self.rail(cx))
                     })
-                    .children(form)
-                    .child(column().flex_1().min_h_0().overflow_hidden().child(page))
-                    .child(footer),
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.toolbar(window.viewport_size().width < scaled(1100., cx), cx))
+                            .children(form)
+                            .child(column().flex_1().min_h_0().overflow_hidden().child(page))
+                            .child(footer),
+                    ),
             );
         if self.show_repo_actions || self.menu.is_some() {
             layout = layout.on_key_down(cx.listener(|app, e: &KeyDownEvent, window, cx| {

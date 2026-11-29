@@ -19,12 +19,10 @@ contents:
     dst: /usr/share/icons/hicolor/256x256/apps/io.github.Jarvis095.GitDesk.png
   - src: LICENSE
     dst: /usr/share/licenses/gitdesk/LICENSE
-  - src: assets/fonts/Barlow-OFL.txt
-    dst: /usr/share/licenses/gitdesk/Barlow-OFL.txt
-  - src: assets/fonts/BarlowCondensed-OFL.txt
-    dst: /usr/share/licenses/gitdesk/BarlowCondensed-OFL.txt
-  - src: assets/fonts/ChivoMono-OFL.txt
-    dst: /usr/share/licenses/gitdesk/ChivoMono-OFL.txt
+  - src: assets/fonts/Archivo-OFL.txt
+    dst: /usr/share/licenses/gitdesk/Archivo-OFL.txt
+  - src: assets/fonts/SplineSansMono-OFL.txt
+    dst: /usr/share/licenses/gitdesk/SplineSansMono-OFL.txt
   - src: target/ThirdPartyNotices.txt
     dst: /usr/share/licenses/gitdesk/ThirdPartyNotices.txt
 overrides:

@@ -451,12 +451,13 @@ fn worktree_status(output: &str) -> Vec<FileChange> {
 }
 
 fn operation(root: &Path) -> Option<&'static str> {
-    const STATES: [(&str, &str); 5] = [
+    const STATES: [(&str, &str); 6] = [
         ("rebase-merge", "Rebase"),
         ("rebase-apply", "Rebase"),
         ("MERGE_HEAD", "Merge"),
         ("CHERRY_PICK_HEAD", "Cherry-pick"),
         ("REVERT_HEAD", "Revert"),
+        ("BISECT_LOG", "Bisect"),
     ];
     // One Git call answers with a line for each marker, in the order asked.
     let mut args = vec!["rev-parse"];
@@ -776,6 +777,22 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<String> {
 }
 
 /// Throws away the working-tree side of each file. Staged content is kept.
+/// Copies the working tree and the index into a hidden ref before throwing changes away, so
+/// GitDesk can put them back. shortcut: `git stash create` cannot include untracked files, so
+/// a discard of untracked files stays without a backup; upgrade when that has to survive too.
+/// A clean worktree answers with nothing, and then there is nothing to protect.
+pub fn backup(root: &Path) -> Result<Option<String>> {
+    // A file rewritten back to its committed content leaves a stale index entry, and
+    // `git stash create` then exits 1 with nothing to say, which would block the discard.
+    git(root, &["update-index", "-q", "--refresh"])?;
+    let created = git(root, &["stash", "create"])?.trim().to_owned();
+    if created.is_empty() {
+        return Ok(None);
+    }
+    git(root, &["update-ref", "refs/gitdesk/undo", &created])?;
+    Ok(Some(created))
+}
+
 pub fn discard(root: &Path, files: &[FileChange]) -> Result<String> {
     let paths = |untracked: bool| {
         files
@@ -783,6 +800,7 @@ pub fn discard(root: &Path, files: &[FileChange]) -> Result<String> {
             .filter(move |file| (file.index == '?') == untracked)
             .map(|file| file.path.as_str())
     };
+    backup(root)?;
     for_paths(root, &["clean", "-f"], paths(true))?;
     for_paths(root, &["restore", "--worktree"], paths(false))
 }
@@ -797,6 +815,7 @@ pub fn discard_staged(root: &Path, files: &[FileChange]) -> Result<String> {
             .filter(move |file| (file.index == 'A') == added)
             .map(|file| file.path.as_str())
     };
+    backup(root)?;
     for_paths(root, &["rm", "--quiet", "-f"], paths(true))?;
     for_paths(root, &["restore", "--staged", "--worktree"], paths(false))
 }
@@ -830,6 +849,98 @@ pub fn ignore(root: &Path, pattern: &str) -> Result<String> {
     rules.push('\n');
     std::fs::write(&file, rules).map_err(|error| format!("Could not update .gitignore. {error}"))?;
     Ok(format!("Added {pattern} to .gitignore."))
+}
+
+/// Names who last changed every line of one file, one blame row per line.
+pub fn blame(root: &Path, path: &str) -> Result<String> {
+    Ok(format_blame(&git(
+        root,
+        &["blame", "--porcelain", "--", path],
+    )?))
+}
+
+/// The report of a finished bisect, naming the commit that introduced the trouble. Newer Git
+/// puts the marked side in quotes; older spellings without them stay covered too.
+pub fn first_bad_commit(output: &str) -> Option<&str> {
+    const SUFFIXES: [&str; 3] = [
+        " is the first bad commit",
+        " is the first 'bad' commit",
+        " is the first \"bad\" commit",
+    ];
+    output.lines().find_map(|line| {
+        SUFFIXES
+            .iter()
+            .find_map(|suffix| line.strip_suffix(suffix))
+            .map(str::trim_start)
+    })
+}
+
+/// Fits text into a column: cut longer text, pad shorter to it.
+fn fit(text: &str, width: usize) -> String {
+    let mut fitted: String = text.chars().take(width).collect();
+    let pad = width - fitted.chars().count();
+    fitted.push_str(&" ".repeat(pad));
+    fitted
+}
+
+/// Days since the Unix epoch to a UTC date, without a calendar dependency.
+fn blame_date(epoch: i64) -> String {
+    let days = epoch.div_euclid(86_400);
+    // The civil-date algorithm of Howard Hinnant: the year 0 starts on March 1st, so February
+    // sits inside the leap rule of the era, and an era is 400 years.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era as i64 * 400 + yoe as i64 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Turns `git blame --porcelain` output into readable rows: the date, then the commit, then
+/// its author, then the line. The columns stay narrow so the line itself keeps the room.
+/// Git names the author and time once for each commit, so a later block of the same commit
+/// takes them from the first.
+fn format_blame(output: &str) -> String {
+    use std::collections::HashMap;
+    let mut rows = Vec::new();
+    let mut sha = String::new();
+    let mut commits: HashMap<String, (&str, i64)> = HashMap::new();
+    for line in output.lines() {
+        if let Some(content) = line.strip_prefix('\t') {
+            let (author, epoch) = commits.get(&sha).copied().unwrap_or_default();
+            rows.push(format!(
+                "{} {} {} {}",
+                blame_date(epoch),
+                fit(&sha[..7.min(sha.len())], 7),
+                // Wide enough for Git's own "Not Committed Yet".
+                fit(author, 17),
+                content,
+            ));
+        } else {
+            // A block header for a new commit: the raw line number makes the columns.
+            if line.split(' ').next().map(str::len) == Some(40) {
+                sha = line[..40].to_owned();
+            }
+            if let Some(name) = line.strip_prefix("author ") {
+                commits.entry(sha.clone()).or_default().0 = name;
+            }
+            if let Some(seconds) = line.strip_prefix("author-time ") {
+                commits.entry(sha.clone()).or_default().1 = seconds.parse().unwrap_or_default();
+            }
+        }
+    }
+    if rows.is_empty() {
+        // An empty file blames to nothing, and a truncated blame still names every line it has.
+        String::new()
+    } else {
+        let mut out = rows.join("\n");
+        out.push('\n');
+        out
+    }
 }
 
 pub fn new_repo(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -1174,7 +1285,10 @@ mod preview_tests {
 
 #[cfg(test)]
 mod changed_files_tests {
-    use super::{ChangedFiles, FileRow, Transfer, ignore_pattern, transfer_line, worktree_status};
+    use super::{
+        ChangedFiles, FileRow, Transfer, backup, first_bad_commit, fit, format_blame,
+        ignore_pattern, transfer_line, worktree_status,
+    };
 
     #[test]
     fn transfer_publishes_progress_and_returns_what_git_said_on_failure() {
@@ -1248,6 +1362,66 @@ mod changed_files_tests {
             super::git(&root, args).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn blame_names_the_day_and_author_of_every_line() {
+        let porcelain = [
+            "9a8b7c6d5e4f3a2b1c0f9e8d7c6b5a4f3e2d1c00 1 1 1",
+            "author Jarvis095",
+            "author-time 1709164800",
+            "author-tz +0000",
+            "summary Fix the widget",
+            "\tfirst line",
+            "1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e 2 2 1",
+            "author Someone Else",
+            "author-time 1709251200",
+            "\tsecond line",
+            "9a8b7c6d5e4f3a2b1c0f9e8d7c6b5a4f3e2d1c00 3 3 1",
+            "\tthird line",
+        ]
+        .join("\n");
+        let rows = format_blame(&porcelain);
+        // 1709164800 seconds is 2024-02-29. The third line belongs to the first commit again,
+        // which Git does not describe twice, and must not take the second commit's author.
+        let (first, second) = (fit("Jarvis095", 17), fit("Someone Else", 17));
+        assert_eq!(
+            rows,
+            format!(
+                "2024-02-29 9a8b7c6 {first} first line\n2024-03-01 1b2c3d4 {second} second line\n2024-02-29 9a8b7c6 {first} third line\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_finished_bisect_names_the_culprit() {
+        let report = [
+            "9a8b7c6d5e4f3a2b1c0f9e8d7c6b5a4f3e2d1c00 is the first bad commit",
+            "commit 9a8b7c6d5e4f3a2b1c0f9e8d7c6b5a4f3e2d1c00",
+        ]
+        .join("\n");
+        assert_eq!(
+            first_bad_commit(&report),
+            Some("9a8b7c6d5e4f3a2b1c0f9e8d7c6b5a4f3e2d1c00")
+        );
+        // Newer Git marks the side it named.
+        assert_eq!(
+            first_bad_commit("b1b335e6dc191e88e1e04c1a2ff3729d16a9b8ea is the first 'bad' commit"),
+            Some("b1b335e6dc191e88e1e04c1a2ff3729d16a9b8ea")
+        );
+        assert_eq!(first_bad_commit("still walking"), None);
+    }
+
+    #[test]
+    fn a_backup_ref_is_not_created_when_there_is_nothing_to_save() {
+        let root = repository("backup", "notes.txt", "a\n");
+        std::fs::write(root.join("notes.txt"), "a\nb\n").unwrap();
+        let backed = backup(&root).unwrap();
+        assert!(backed.is_some(), "{backed:?}");
+        // Back to what the last commit holds: nothing to back up, though the index is stale.
+        std::fs::write(root.join("notes.txt"), "a\n").unwrap();
+        assert_eq!(backup(&root).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

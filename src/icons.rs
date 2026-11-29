@@ -32,6 +32,16 @@ pub enum Glyph {
     Chevron,
 }
 
+/// Rail icons: real vector marks from the embedded Lucide set, by asset path. Each draws with
+/// the color handed in, so hover and selection restyle them freely.
+pub fn rail_icon(path: &'static str, color: Hsla, size: f32) -> impl IntoElement {
+    gpui::svg()
+        .path(path)
+        .flex_shrink_0()
+        .text_color(color)
+        .size(px(size))
+}
+
 pub fn glyph(symbol: Glyph, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),

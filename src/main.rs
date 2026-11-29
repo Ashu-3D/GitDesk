@@ -22,19 +22,15 @@ use std::{
 
 /// Green and red mean lines added and removed, and nothing else. Each is a light-theme and a
 /// dark-theme value: the ink for text, and the fill behind a changed line of a diff.
-const ADDED: [u32; 2] = [0x177531, 0x5fcf80];
-const REMOVED: [u32; 2] = [0xc2281b, 0xff8674];
-const ADDED_ROW: [u32; 2] = [0xe2f3e7, 0x12301d];
-const REMOVED_ROW: [u32; 2] = [0xfbe6e3, 0x3a1a17];
+const ADDED: [u32; 2] = [0x1a7a3d, 0x63c48f];
+const REMOVED: [u32; 2] = [0xc04a3a, 0xe88a78];
+const ADDED_ROW: [u32; 2] = [0xe3f2e4, 0x142a1c];
+const REMOVED_ROW: [u32; 2] = [0xfbe9e4, 0x38201d];
 
-/// The label bar is black in both themes: its ground in the light and the dark theme, its
-/// text, quiet text, rules and hover fill, and the hover fill of the white button on it.
-const BAR: [u32; 2] = [0x0a0a0a, 0x000000];
-const BAR_INK: u32 = 0xffffff;
-const BAR_QUIET: u32 = 0xa8a8a8;
-const BAR_LINE: u32 = 0x3a3a3a;
-const BAR_HOVER: u32 = 0x262626;
-const BAR_INK_HOVER: u32 = 0xdcdcd8;
+/// The Quarry world's rail is ink in both themes: its ground, its quiet ink and its hover.
+const RAIL: u32 = 0x191f1c;
+const RAIL_QUIET: u32 = 0xb9c2bb;
+const RAIL_HOVER: u32 = 0x2b362f;
 
 /// Body text at 100%. The views write every size relative to it.
 const BASE_TEXT: f32 = 14.;
@@ -202,19 +198,19 @@ impl Appearance {
         }
         let theme = Theme::global_mut(cx);
         let dark = theme.is_dark();
-        // Label black on white. Orange is the next action, blue is keyboard focus, and green
-        // and red are lines added and removed. The dark theme swaps the two inks.
-        theme.font_family = "Barlow".into();
-        theme.mono_font_family = "Chivo Mono".into();
+        // Quarry: warm paper in the light theme, a green-charcoal inversion in the dark, with
+        // one teal marking every action that matters. Added and removed mean green and red.
+        theme.font_family = "Archivo".into();
+        theme.mono_font_family = "Spline Sans Mono".into();
         theme.font_size = px(BASE_TEXT * text_scale());
-        theme.radius = px(3.);
-        theme.background = rgb(if dark { 0x0e0e0d } else { 0xffffff }).into();
-        theme.foreground = rgb(if dark { 0xf1f1ee } else { 0x0a0a0a }).into();
-        theme.muted = rgb(if dark { 0x1b1b19 } else { 0xf1f1ee }).into();
-        theme.muted_foreground = rgb(if dark { 0xa8a8a2 } else { 0x5a5a56 }).into();
-        theme.border = rgb(if dark { 0x34342f } else { 0xdcdcd8 }).into();
-        theme.input = rgb(if dark { 0xb8b8b2 } else { 0x0a0a0a }).into();
-        theme.accent = rgb(if dark { 0x2c2c29 } else { 0xe8e8e3 }).into();
+        theme.radius = px(8.);
+        theme.background = rgb(if dark { 0x121814 } else { 0xf4f3ee }).into();
+        theme.foreground = rgb(if dark { 0xe8efea } else { 0x191f1c }).into();
+        theme.muted = rgb(if dark { 0x1a231e } else { 0xe9e7de }).into();
+        theme.muted_foreground = rgb(if dark { 0x9aa69e } else { 0x66716a }).into();
+        theme.border = rgb(if dark { 0x2e3a32 } else { 0xe0ded5 }).into();
+        theme.input = rgb(if dark { 0xb9c2bb } else { 0x191f1c }).into();
+        theme.accent = rgb(if dark { 0x1d2b23 } else { 0xe0f0e8 }).into();
         theme.accent_foreground = theme.foreground;
         theme.secondary = theme.muted;
         theme.secondary_foreground = theme.foreground;
@@ -222,17 +218,16 @@ impl Appearance {
         theme.secondary_active = theme.border;
         theme.success = rgb(ADDED[usize::from(dark)]).into();
         theme.danger = rgb(REMOVED[usize::from(dark)]).into();
-        theme.primary = rgb(0xff5a00).into();
-        theme.primary_foreground = rgb(0x0a0a0a).into();
-        theme.primary_hover = rgb(0xff7a33).into();
-        theme.primary_active = rgb(0xe04e00).into();
-        // One blue that keeps 4:1 against white, ink and the dark background alike.
-        theme.ring = rgb(0x2a6df4).into();
+        theme.primary = rgb(if dark { 0x2fbf8f } else { 0x0e8a60 }).into();
+        theme.primary_foreground = rgb(if dark { 0x06231a } else { 0xfffefb }).into();
+        theme.primary_hover = rgb(if dark { 0x46d9a4 } else { 0x0a7752 }).into();
+        theme.primary_active = rgb(if dark { 0x2aa67c } else { 0x08603f }).into();
+        theme.ring = rgb(if dark { 0x2fbf8f } else { 0x0e8a60 }).into();
         theme.popover = theme.background;
         theme.popover_foreground = theme.foreground;
         theme.scrollbar_show = gpui_component::scroll::ScrollbarShow::Always;
         theme.scrollbar = theme.background;
-        theme.scrollbar_thumb = rgb(if dark { 0x6e6e68 } else { 0x8a8a84 }).into();
+        theme.scrollbar_thumb = rgb(if dark { 0x3a453d } else { 0xb9b7ac }).into();
         theme.scrollbar_thumb_hover = theme.foreground;
         theme.caret = theme.foreground;
         theme.selection = theme.ring.opacity(0.28);
@@ -429,6 +424,9 @@ struct GitDesk {
     history_id: Option<String>,
     branch_selection: Option<(String, bool)>,
     stash_selection: Option<String>,
+    /// The commit marked bad while the bisect waits for the last good one. Empty once Git
+    /// walks, when the list shows the commit to test and the banner asks good or bad.
+    bisect_bad: Option<String>,
     account: Account,
     /// How the last look at the sign-in ended: `signed`, `skipped`, or empty on a first run.
     /// It decides whether the window opens on the sign-in screen.
@@ -600,6 +598,7 @@ impl GitDesk {
             history_id: None,
             branch_selection: None,
             stash_selection: None,
+            bisect_bad: None,
             account: Account::Checking,
             sign_in_note: settings_read("github").trim().to_owned(),
             pr_selection: None,
@@ -900,6 +899,7 @@ impl GitDesk {
         self.history_id = None;
         self.branch_selection = None;
         self.stash_selection = None;
+        self.bisect_bad = None;
         self.form = None;
         self.filter.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -958,6 +958,11 @@ impl GitDesk {
         };
         let sha = commit.id.clone();
         let subject = commit.subject.clone();
+        // A bisect waiting for its good end takes the click, instead of showing the commit.
+        if self.bisect_bad.take().is_some() {
+            self.bisect_pick(sha.clone(), window, cx);
+            return;
+        }
         self.history_scroll = UniformListScrollHandle::new();
         self.show_history_files = false;
         self.history_id = Some(sha.clone());
@@ -1070,6 +1075,7 @@ impl GitDesk {
         self.show_branch_tools = false;
         self.pr_selection = None;
         self.form = None;
+        self.bisect_bad = None;
         self.page = Page::Repositories;
         self.navigate(Page::Changes, window, cx);
         match saved {
@@ -1544,6 +1550,64 @@ impl GitDesk {
                 let progress = app.watch_progress(cx);
                 app.mutate("Force pushing branch…", window, cx, move |root| {
                     git::push_current(root, true, &progress)
+                })
+            },
+        );
+    }
+
+    /// Marks the chosen commit as the first bad one, ready for the last good one to be picked.
+    fn bisect_start(&mut self, bad: String, window: &Window, cx: &mut Context<Self>) {
+        // Git checks out other commits while it searches, and local changes stop it halfway.
+        if self.repo.as_ref().is_some_and(|repo| !repo.files.entries.is_empty()) {
+            self.report("Commit or stash your changes before a bisect.", true, cx);
+            return;
+        }
+        self.bisect_bad = Some(bad.clone());
+        self.command(
+            vec!["bisect".into(), "start".into(), bad],
+            "Starting bisect…",
+            window,
+            cx,
+        );
+    }
+
+    /// Marks the clicked commit as the last good one, which starts the walk to the culprit.
+    fn bisect_pick(&mut self, good: String, window: &Window, cx: &mut Context<Self>) {
+        self.bisect_bad = None;
+        self.mutate("Starting the bisect search…", window, cx, move |root| {
+            bisect_step(root, &["bisect", "good", good.as_str()])
+        });
+    }
+
+    /// Answers the tested commit: it either works and the walk goes on, or it broke and Git
+    /// names the culprit.
+    fn bisect_mark(&mut self, good: bool, window: &Window, cx: &mut Context<Self>) {
+        let word = if good { "good" } else { "bad" };
+        self.mutate("Testing the checked-out commit…", window, cx, move |root| {
+            bisect_step(root, &["bisect", word])
+        });
+    }
+
+    /// Ends the search without a culprit and puts the branch back.
+    fn bisect_abort(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.bisect_bad = None;
+        self.mutate("Ending the bisect…", window, cx, |root| {
+            git::git(root, &["bisect", "reset"])
+        });
+    }
+
+    /// Puts the backup of the last discard back into the working tree.
+    fn restore_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(
+            "Restore the last discarded changes?",
+            "GitDesk reapplies the backup it made at the last discard. Files it kept are overwritten with what the backup holds, and the backup stays in place until the next discard.",
+            "Restore",
+            window,
+            cx,
+            move |app, window, cx| {
+                app.mutate("Restoring discarded changes…", window, cx, |root| {
+                    git::git(root, &["stash", "apply", "--quiet", "refs/gitdesk/undo"])
+                        .map(|_| "Discarded changes are back.".to_owned())
                 })
             },
         );
@@ -2210,6 +2274,20 @@ actions!(
     ]
 );
 
+/// One step of the bisect walk: Git checks out the next commit to test, or the walk ends and
+/// the culprit is named. Git tells its next step on stderr, which a successful run drops, so
+/// the report asks Git what it has checked out.
+fn bisect_step(root: &Path, args: &[&str]) -> git::Result<String> {
+    let report = git::git(root, args)?;
+    if let Some(sha) = git::first_bad_commit(&report) {
+        let culprit = git::git(root, &["show", "-s", "--format=%s", sha])?;
+        git::git(root, &["bisect", "reset"])?;
+        return Ok(format!("Found it. First bad commit: {}", culprit.trim()));
+    }
+    let tested = git::git(root, &["show", "-s", "--format=%s", "HEAD"])?.trim().to_owned();
+    Ok(format!("Now testing {tested}"))
+}
+
 /// The menu bar. macOS shows it; elsewhere the same commands live in the window.
 fn menus(cx: &mut App) {
     use gpui_component::input;
@@ -2336,6 +2414,40 @@ fn shortcuts(cx: &mut App, window: AnyWindowHandle, view: &WeakEntity<GitDesk>) 
     });
 }
 
+
+/// The embedded rail icons, served to gpui's svg loader by path.
+struct EmbeddedAssets;
+
+impl AssetSource for EmbeddedAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match path {
+            "icons/folder.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/icons/folder.svg"
+            ) as &[u8]))),
+            "icons/file-text.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/icons/file-text.svg"
+            ) as &[u8]))),
+            "icons/clock.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/icons/clock.svg"
+            ) as &[u8]))),
+            "icons/git-branch.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/icons/git-branch.svg"
+            ) as &[u8]))),
+            "icons/git-pull-request.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/icons/git-pull-request.svg"
+            ) as &[u8]))),
+            "icons/settings.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/icons/settings.svg"
+            ) as &[u8]))),
+            _ => Ok(None),
+        }
+    }
+
+    fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
 fn main() {
     const APP_ID: &str = "io.github.Jarvis095.GitDesk";
     #[cfg(windows)]
@@ -2345,18 +2457,16 @@ fn main() {
         );
     }
     let path = std::env::args_os().nth(1).map(PathBuf::from);
-    Application::new().run(move |cx| {
+    Application::new().with_assets(EmbeddedAssets).run(move |cx| {
         cx.text_system()
             .add_fonts(
                 [
-                    &include_bytes!("../assets/fonts/Barlow-Regular.ttf")[..],
-                    include_bytes!("../assets/fonts/Barlow-Medium.ttf"),
-                    include_bytes!("../assets/fonts/Barlow-SemiBold.ttf"),
-                    include_bytes!("../assets/fonts/Barlow-Bold.ttf"),
-                    include_bytes!("../assets/fonts/BarlowCondensed-SemiBold.ttf"),
-                    include_bytes!("../assets/fonts/BarlowCondensed-Bold.ttf"),
-                    include_bytes!("../assets/fonts/ChivoMono-Regular.ttf"),
-                    include_bytes!("../assets/fonts/ChivoMono-Bold.ttf"),
+                    &include_bytes!("../assets/fonts/Archivo-400.ttf")[..],
+                    include_bytes!("../assets/fonts/Archivo-500.ttf"),
+                    include_bytes!("../assets/fonts/Archivo-600.ttf"),
+                    include_bytes!("../assets/fonts/Archivo-700.ttf"),
+                    include_bytes!("../assets/fonts/SplineSansMono-Regular.ttf"),
+                    include_bytes!("../assets/fonts/SplineSansMono-Medium.ttf"),
                 ]
                 .map(std::borrow::Cow::Borrowed)
                 .into(),
