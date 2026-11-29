@@ -1,6 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod accessibility;
 mod branch_path;
 mod controls;
@@ -17,8 +16,141 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
+
+/// Green and red mean lines added and removed, and nothing else. Each is a light-theme and a
+/// dark-theme value: the ink for text, and the fill behind a changed line of a diff.
+const ADDED: [u32; 2] = [0x177531, 0x5fcf80];
+const REMOVED: [u32; 2] = [0xc2281b, 0xff8674];
+const ADDED_ROW: [u32; 2] = [0xe2f3e7, 0x12301d];
+const REMOVED_ROW: [u32; 2] = [0xfbe6e3, 0x3a1a17];
+
+/// Body text at 100%. The views write every size relative to it.
+const BASE_TEXT: f32 = 14.;
+/// The text sizes Settings offers, in percent. 0 follows the operating system.
+const TEXT_SIZES: [u32; 5] = [0, 100, 112, 125, 150];
+/// The chosen text size, in percent; 0 follows the operating system.
+static TEXT_SIZE: AtomicU32 = AtomicU32::new(0);
+
+fn text_scale() -> f32 {
+    match TEXT_SIZE.load(Ordering::Relaxed) {
+        0 => system_text_scale(),
+        percent => percent as f32 / 100.,
+    }
+}
+
+/// The smallest window that still shows a file list beside a diff. It grows with the text,
+/// since larger text needs the same room in larger pixels, and stays within the display.
+fn min_window(cx: &App) -> Size<Pixels> {
+    let scale = text_scale();
+    let wanted = size(px(850. * scale), px(560. * scale));
+    match cx.primary_display() {
+        Some(display) => {
+            let room = display.bounds().size;
+            size(
+                wanted.width.min(room.width * 0.9),
+                wanted.height.min(room.height * 0.85),
+            )
+        }
+        None => wanted,
+    }
+}
+
+/// The transfer meter in the status bar, the one thing in the window that moves. A redraw
+/// of the meter is a redraw of the window, so it moves 30 times a second, not at the
+/// display's own rate.
+struct Meter {
+    started: Instant,
+    /// Once Git has reported a figure: the percent the fill eases from and to, and when
+    /// that ease began.
+    fill: Option<(u8, u8, Instant)>,
+    /// The system asked for no motion when the transfer started.
+    still: bool,
+}
+
+impl Meter {
+    const FRAME: Duration = Duration::from_millis(33);
+    const EASE: Duration = Duration::from_millis(180);
+    /// One pass of the block along the track, while Git has not said how far along it is.
+    const TRAVEL: Duration = Duration::from_millis(1200);
+
+    /// Whether the next frame differs from this one.
+    fn moving(&self) -> bool {
+        !self.still
+            && self
+                .fill
+                .is_none_or(|(from, to, since)| from < to && since.elapsed() < Self::EASE)
+    }
+}
+
+/// Whether the system asks windows to keep still: "Animation effects" off on Windows, "Reduce
+/// motion" on macOS, animations off in GNOME. Anything that cannot be read counts as no.
+fn reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+        let mut animated = windows::core::BOOL(1);
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut animated).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        read.is_ok() && !animated.as_bool()
+    }
+    #[cfg(not(windows))]
+    {
+        // Asked once: each answer costs a short-lived process.
+        static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STILL.get_or_init(|| {
+            let (program, args, still) = if cfg!(target_os = "macos") {
+                ("defaults", &["read", "com.apple.universalaccess", "reduceMotion"][..], "1")
+            } else {
+                (
+                    "gsettings",
+                    &["get", "org.gnome.desktop.interface", "enable-animations"][..],
+                    "false",
+                )
+            };
+            std::process::Command::new(program)
+                .args(args)
+                .output()
+                .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == still)
+        })
+    }
+}
+
+/// Windows' Accessibility > Text size, from 100% to 225%. Other systems scale text with the
+/// display, which GPUI already follows, so they report 100%.
+fn system_text_scale() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+        let mut percent = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let found = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows::core::w!("Software\\Microsoft\\Accessibility"),
+                windows::core::w!("TextScaleFactor"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut percent).cast()),
+                Some(&mut size),
+            )
+        };
+        if found.is_ok() {
+            return (percent as f32 / 100.).clamp(1., 2.25);
+        }
+    }
+    1.
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Appearance {
@@ -65,7 +197,7 @@ impl Appearance {
         // and red are lines added and removed. The dark theme swaps the two inks.
         theme.font_family = "Barlow".into();
         theme.mono_font_family = "Chivo Mono".into();
-        theme.font_size = px(14.);
+        theme.font_size = px(BASE_TEXT * text_scale());
         theme.radius = px(3.);
         theme.background = rgb(if dark { 0x0e0e0d } else { 0xffffff }).into();
         theme.foreground = rgb(if dark { 0xf1f1ee } else { 0x0a0a0a }).into();
@@ -79,13 +211,14 @@ impl Appearance {
         theme.secondary_foreground = theme.foreground;
         theme.secondary_hover = theme.accent;
         theme.secondary_active = theme.border;
-        theme.success = rgb(if dark { 0x5fcf80 } else { 0x1a7f37 }).into();
-        theme.danger = rgb(if dark { 0xff8674 } else { 0xc2281b }).into();
+        theme.success = rgb(ADDED[usize::from(dark)]).into();
+        theme.danger = rgb(REMOVED[usize::from(dark)]).into();
         theme.primary = rgb(0xff5a00).into();
         theme.primary_foreground = rgb(0x0a0a0a).into();
         theme.primary_hover = rgb(0xff7a33).into();
         theme.primary_active = rgb(0xe04e00).into();
-        theme.ring = rgb(if dark { 0x7fb0ff } else { 0x1456c4 }).into();
+        // One blue that keeps 4:1 against white, ink and the dark background alike.
+        theme.ring = rgb(0x2a6df4).into();
         theme.popover = theme.background;
         theme.popover_foreground = theme.foreground;
         theme.scrollbar_show = gpui_component::scroll::ScrollbarShow::Always;
@@ -215,6 +348,10 @@ struct Details {
     title: String,
     text: std::rc::Rc<str>,
     conflict: Option<(String, String)>,
+    /// The conflicted file as it is on disk now, markers and all.
+    working: git::WorkingCopy,
+    /// Scroll state of the conflict panes: current side, incoming side, working copy.
+    conflict_lists: Option<[ListState; 3]>,
     commit_body: String,
     commit_files: Vec<String>,
     commit_file: Option<String>,
@@ -222,6 +359,25 @@ struct Details {
 }
 
 impl Details {
+    /// Shows a conflicted file: both sides and the file as it stands.
+    fn conflict(&mut self, sides: (String, String), working: git::WorkingCopy) {
+        self.conflict_lists = Some([&sides.0, &sides.1, &working.text].map(|text| {
+            ListState::new(text.lines().count(), ListAlignment::Top, px(64.))
+        }));
+        self.conflict = Some(sides);
+        self.working = working;
+    }
+
+    /// Takes the working copy as read again from disk; nothing moves if it is unchanged.
+    fn reload_working(&mut self, working: git::WorkingCopy) {
+        if self.working != working
+            && let Some(lists) = &self.conflict_lists
+        {
+            lists[2].reset(working.text.lines().count());
+            self.working = working;
+        }
+    }
+
     fn new(title: String, preview: impl Into<git::Preview>) -> Self {
         let preview = preview.into();
         Self {
@@ -292,6 +448,8 @@ struct GitDesk {
     show_branch_tools: bool,
     form_launcher: Option<FocusHandle>,
     dialog_focus: FocusHandle,
+    /// Held by the whole window, so keys such as Tab reach it when no control has focus.
+    window_focus: FocusHandle,
     whitespace: bool,
     appearance: Appearance,
     busy: bool,
@@ -299,6 +457,8 @@ struct GitDesk {
     generation: u64,
     sync_task: Option<Task<()>>,
     progress: git::Progress,
+    /// Present while a fetch, pull, push or clone is the running job.
+    meter: Option<Meter>,
     update: update::Status,
     update_task: Option<Task<()>>,
     status: String,
@@ -421,16 +581,41 @@ impl GitDesk {
             show_branch_tools: false,
             form_launcher: None,
             dialog_focus: cx.focus_handle(),
+            window_focus: cx.focus_handle(),
             whitespace: false,
             busy: false,
             generation: 0,
             sync_task: None,
             progress: git::Progress::default(),
+            meter: None,
             update: update::Status::default(),
             update_task: None,
             status: "Ready".into(),
             error: false,
         }
+    }
+
+    fn set_text_size(&mut self, percent: u32, window: &mut Window, cx: &mut Context<Self>) {
+        TEXT_SIZE.store(percent, Ordering::Relaxed);
+        self.appearance.apply(window, cx);
+        // The window's minimum size is fixed when it opens, so a window now too small for
+        // the text is grown here; the new minimum itself applies from the next start.
+        let (least, now) = (min_window(cx), window.viewport_size());
+        if !window.is_maximized()
+            && !window.is_fullscreen()
+            && (now.width < least.width || now.height < least.height)
+        {
+            window.resize(size(now.width.max(least.width), now.height.max(least.height)));
+        }
+        let _ = settings_write("text-size", &percent.to_string());
+        self.report(
+            match percent {
+                0 => "Text size follows the system.".to_owned(),
+                percent => format!("Text size set to {percent}%."),
+            },
+            false,
+            cx,
+        );
     }
 
     fn set_appearance(
@@ -481,6 +666,7 @@ impl GitDesk {
             let result = task.await;
             let _ = view.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.meter = None;
                 match result {
                     Ok(value) => success(app, value, window, cx),
                     Err(error) => app.report(error, true, cx),
@@ -1041,26 +1227,50 @@ impl GitDesk {
 
     /// Starts showing transfer progress until the running job ends, and returns the handle the
     /// job reports through.
-    fn watch_progress(&self, cx: &mut Context<Self>) -> git::Progress {
+    fn watch_progress(&mut self, cx: &mut Context<Self>) -> git::Progress {
+        // A job already running keeps the window; this transfer will not start.
+        if !self.busy {
+            self.meter = Some(Meter {
+                started: Instant::now(),
+                fill: None,
+                still: reduced_motion(),
+            });
+        }
         let progress = self.progress.clone();
         cx.spawn(async move |view, cx| {
             let mut shown = None;
+            // Git is asked a few times a second; while the meter moves, once a frame.
+            let mut wait = Duration::from_millis(120);
+            let mut moved = false;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
+                cx.background_executor().timer(wait).await;
                 let latest = git::latest(&progress);
                 let changed = latest != shown;
                 shown = latest;
+                let percent = shown.as_ref().and_then(|transfer| transfer.percent);
                 let running = view.update(cx, |app, cx| {
-                    if changed {
+                    let mut moving = false;
+                    if let Some(meter) = &mut app.meter {
+                        if changed && let Some(percent) = percent {
+                            // Git counts each phase from zero again; the fill starts over
+                            // with it instead of running backwards.
+                            let reached = meter.fill.map_or(0, |(_, to, _)| to);
+                            let from = if percent < reached { 0 } else { reached };
+                            meter.fill = Some((from, percent, Instant::now()));
+                        }
+                        moving = meter.moving();
+                    }
+                    // One more frame after the last moving one, to land on the final figure.
+                    if changed || moving || moved {
                         cx.notify();
                     }
+                    moved = moving;
                     app.busy
                 });
                 if !matches!(running, Ok(true)) {
                     break;
                 }
+                wait = if moved { Meter::FRAME } else { Duration::from_millis(120) };
             }
         })
         .detach();
@@ -1423,25 +1633,32 @@ impl GitDesk {
             .filter(|_| self.page == Page::Changes);
         let work = cx.background_executor().spawn(async move {
             let snapshot = git::snapshot(&root)?;
-            let diff = selected.and_then(|(file, staged)| {
+            let file = selected.and_then(|(file, staged)| {
                 let file = snapshot.files.entries.iter().find(|entry| {
                     entry.path == file.path
-                        && !entry.has_conflict()
                         && if staged {
                             entry.has_staged()
                         } else {
                             entry.has_work()
                         }
                 })?;
-                git::diff(&root, file, staged, whitespace).ok()
+                Some((file, staged))
             });
-            Ok::<_, String>((snapshot, diff))
+            // A conflicted file shows its working copy, which an editor may have changed.
+            let (diff, working) = match file {
+                Some((file, _)) if file.has_conflict() => {
+                    (None, Some(git::working_copy(&root, &file.path)))
+                }
+                Some((file, staged)) => (git::diff(&root, file, staged, whitespace).ok(), None),
+                None => (None, None),
+            };
+            Ok::<_, String>((snapshot, diff, working))
         });
         self.sync_task = Some(cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |app, cx| {
                 app.sync_task = None;
-                let Ok((snapshot, diff)) = result else {
+                let Ok((snapshot, diff, working)) = result else {
                     return;
                 };
                 if app.busy
@@ -1459,6 +1676,9 @@ impl GitDesk {
                     }
                     (None, _) if had_selection => app.details = Details::default(),
                     _ => {}
+                }
+                if let Some(working) = working {
+                    app.details.reload_working(working);
                 }
                 app.replace_snapshot(snapshot, cx);
                 cx.notify();
@@ -1512,16 +1732,21 @@ impl GitDesk {
                 cx,
                 move || {
                     let text = git::diff(&root, &file, false, false)?;
-                    Ok((text, git::conflict_sides(&root, &file.path)?))
+                    let sides = git::conflict_sides(&root, &file.path)?;
+                    Ok((text, sides, git::working_copy(&root, &file.path)))
                 },
-                move |app, (text, sides), _, cx| {
+                move |app, (text, sides, working), _, cx| {
                     app.details = Details::new(title, text);
-                    app.details.conflict = Some(sides);
                     app.report(
-                        "Review both sides before marking the file resolved.",
+                        match working.conflicts {
+                            0 => "No conflict markers are left. Mark the file resolved when it is ready.".to_owned(),
+                            1 => "1 conflict to resolve. Choose a side, or edit the file in your editor.".to_owned(),
+                            n => format!("{n} conflicts to resolve. Choose a side, or edit the file in your editor."),
+                        },
                         false,
                         cx,
                     );
+                    app.details.conflict(sides, working);
                 },
             );
         } else {
@@ -1529,6 +1754,45 @@ impl GitDesk {
                 git::diff(root, &file, staged, whitespace)
             });
         }
+    }
+
+    /// Counts the conflicts in the file again, since an editor may have changed it since it
+    /// was loaded, then asks before staging it as resolved.
+    fn mark_resolved(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        let file = path.clone();
+        self.job(
+            "Checking the file for conflict markers…",
+            window,
+            cx,
+            move || Ok(git::working_copy(&root, &file)),
+            move |app, working, window, cx| {
+                let (message, detail) = match working.conflicts {
+                    0 => (
+                        format!("Mark {path} as resolved?"),
+                        "Git stages the file as it is now.",
+                    ),
+                    left => (
+                        if left == 1 {
+                            format!("{path} still has 1 conflict. Mark it as resolved anyway?")
+                        } else {
+                            format!("{path} still has {left} conflicts. Mark it as resolved anyway?")
+                        },
+                        "The conflict markers would be committed as part of the file.",
+                    ),
+                };
+                if app.details.title == path {
+                    app.details.reload_working(working);
+                }
+                app.report("Ready", false, cx);
+                let args = vec!["add".to_owned(), "--".to_owned(), path];
+                app.ask(&message, detail, "Mark resolved", window, cx, move |app, w, cx| {
+                    app.command(args, "Running Git…", w, cx)
+                });
+            },
+        );
     }
 
     fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
@@ -1832,9 +2096,72 @@ actions!(
         OpenEditor,
         OpenTerminal,
         ShowInFileManager,
-        ViewOnGitHub
+        ViewOnGitHub,
+        Quit
     ]
 );
+
+/// The menu bar. macOS shows it; elsewhere the same commands live in the window.
+fn menus(cx: &mut App) {
+    use gpui_component::input;
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus(vec![
+        Menu {
+            name: "GitDesk".into(),
+            items: vec![
+                MenuItem::action("Settings…", ShowSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit GitDesk", Quit),
+            ],
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Changes", ShowChanges),
+                MenuItem::action("History", ShowHistory),
+                MenuItem::action("Branches", ShowBranches),
+                MenuItem::separator(),
+                MenuItem::action("Repositories", ShowRepositories),
+            ],
+        },
+        Menu {
+            name: "Repository".into(),
+            items: vec![
+                MenuItem::action("Fetch", FetchRemote),
+                MenuItem::action("Pull", PullCommits),
+                MenuItem::action("Push", PushCommits),
+                MenuItem::separator(),
+                MenuItem::action("Open in Editor", OpenEditor),
+                MenuItem::action("Open in Terminal", OpenTerminal),
+                MenuItem::action("Show in File Manager", ShowInFileManager),
+                MenuItem::action("View on GitHub", ViewOnGitHub),
+            ],
+        },
+        Menu {
+            name: "Branch".into(),
+            items: vec![
+                MenuItem::action("New Branch…", CreateBranch),
+                MenuItem::action("Create Pull Request", CreatePullRequest),
+            ],
+        },
+    ]);
+}
 
 /// Binds a window-wide shortcut. Text fields keep their own meaning for the same keys.
 fn shortcut<A: Action>(
@@ -1927,28 +2254,49 @@ fn main() {
             )
             .expect("Could not load the bundled fonts");
         gpui_component::init(cx);
+        cx.set_global(controls::KeyboardFocus::default());
+        // Tab is bound as an action, so it never reaches key listeners; it is observed here.
+        cx.observe_keystrokes(|event, window, cx| {
+            if event.keystroke.key == "tab" && !cx.global::<controls::KeyboardFocus>().0 {
+                cx.set_global(controls::KeyboardFocus(true));
+                window.refresh();
+            }
+        })
+        .detach();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1260.), px(830.)), cx);
+        // Read before the window opens: its minimum size depends on the text size.
+        TEXT_SIZE.store(
+            settings_read("text-size").trim().parse().unwrap_or(0),
+            Ordering::Relaxed,
+        );
+        let least = min_window(cx);
+        let bounds = Bounds::centered(
+            None,
+            size(px(1260.).max(least.width), px(830.).max(least.height)),
+            cx,
+        );
+        // The screen-reader bridge on Windows and macOS has to attach before the window is
+        // first shown, so the window opens hidden there and is shown once the bridge is in.
+        let hidden = cfg!(any(windows, target_os = "macos"));
         let options = WindowOptions {
             app_id: Some(APP_ID.into()),
-            show: !cfg!(windows),
-            focus: !cfg!(windows),
+            show: !hidden,
+            focus: !hidden,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("GitDesk".into()),
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(850.), px(560.))),
+            window_min_size: Some(least),
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| {
-                #[cfg(windows)]
                 accessibility::install(window, cx);
                 let mut app = GitDesk::new(window, cx);
                 if let Some(path) = path {
@@ -1958,8 +2306,10 @@ fn main() {
                 app
             });
             shortcuts(cx, window.window_handle(), &view.downgrade());
-            #[cfg(windows)]
-            window.activate_window();
+            menus(cx);
+            if hidden {
+                window.activate_window();
+            }
             cx.new(|cx| Root::new(view, window, cx))
         })
         .expect("Could not open the GitDesk window");

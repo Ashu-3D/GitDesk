@@ -1,6 +1,6 @@
 use super::*;
 use gpui_component::{
-    Disableable, Sizable, Size as ControlSize,
+    ActiveTheme, Disableable, Sizable, Size as ControlSize,
     button::{Button as NativeButton, ButtonVariant, ButtonVariants},
     input::Input as NativeInput,
 };
@@ -110,22 +110,113 @@ impl RenderOnce for Button {
                     click(e, w, cx);
                 }
             })
-            .render(w, cx);
-        #[cfg(windows)]
-        {
-            return crate::accessibility::button(
-                inner,
-                self.key,
-                self.name,
-                self.disabled,
-                self.checked,
-                self.selected,
-                focus,
-                self.click,
-            );
-        }
-        #[cfg(not(windows))]
-        inner
+            .render(w, cx)
+            .into_any_element();
+        // gpui-component draws its focus ring at a fifth of its colour; this one is solid.
+        let inner = if focus.is_focused(w) && keyboard_focus(cx) {
+            Ring::wrap(inner, cx.theme().ring, cx.theme().background)
+        } else {
+            inner
+        };
+        crate::accessibility::button(
+            inner,
+            self.key,
+            self.name,
+            self.disabled,
+            self.checked,
+            self.selected,
+            focus,
+            self.click,
+        )
+    }
+}
+
+/// Whether the last input came from the keyboard. Focus rings show while moving with Tab
+/// and go away at the next click.
+#[derive(Default)]
+pub struct KeyboardFocus(pub bool);
+impl Global for KeyboardFocus {}
+
+fn keyboard_focus(cx: &App) -> bool {
+    cx.try_global::<KeyboardFocus>().is_some_and(|k| k.0)
+}
+
+/// Paints a focus ring inside a control's own bounds: 2px of focus blue with a 1px line of
+/// the background inside it, so it reads on white, ink and orange fills alike. Drawing inside
+/// the bounds keeps it out of layout and out of reach of a list's clipping.
+struct Ring {
+    inner: AnyElement,
+    color: Hsla,
+    gap: Hsla,
+}
+impl Ring {
+    fn wrap(inner: AnyElement, color: Hsla, gap: Hsla) -> AnyElement {
+        Self { inner, color, gap }.into_any_element()
+    }
+}
+impl IntoElement for Ring {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+impl Element for Ring {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.inner.request_layout(w, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.prepaint(w, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(w, cx);
+        let ring = px(2.);
+        w.paint_quad(quad(
+            bounds,
+            px(3.),
+            transparent_black(),
+            ring,
+            self.color,
+            BorderStyle::Solid,
+        ));
+        w.paint_quad(quad(
+            bounds.dilate(-ring),
+            px(1.),
+            transparent_black(),
+            px(1.),
+            self.gap,
+            BorderStyle::Solid,
+        ));
     }
 }
 
@@ -161,33 +252,14 @@ impl Styled for Input {
     }
 }
 impl RenderOnce for Input {
-    fn render(self, _w: &mut Window, _cx: &mut App) -> impl IntoElement {
-        #[cfg(windows)]
-        {
-            return crate::accessibility::input(
-                self.inner,
-                self.state,
-                self.label,
-                self.disabled,
-                _cx,
-            );
-        }
-        #[cfg(not(windows))]
-        self.inner
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::accessibility::input(self.inner, self.state, self.label, self.disabled, cx)
     }
 }
 
 pub fn readable(key: impl Into<SharedString>, value: impl Into<SharedString>) -> AnyElement {
     let value = value.into();
-    #[cfg(windows)]
-    {
-        return crate::accessibility::label(value.clone(), key.into(), value).into_any_element();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = key;
-        value.into_any_element()
-    }
+    crate::accessibility::label(value.clone(), key.into(), value).into_any_element()
 }
 
 /// Text kept to one line, ending in an ellipsis when it does not fit.

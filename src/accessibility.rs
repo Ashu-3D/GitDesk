@@ -1,57 +1,49 @@
+//! Tells screen readers what is in the window: every named control is painted through
+//! `Wrapped`, which records it, and the frame hands the finished tree to the platform.
+
+mod adapter;
+
 use super::*;
 use accesskit::{
-    Action as AxAction, ActionData, ActionHandler, ActionRequest, ActivationHandler, Node, NodeId,
-    Rect, Role, TreeId, TreeInfo, TreeUpdate,
+    Action as AxAction, ActionData, ActionRequest, Node, NodeId, Rect, Role, TreeId, TreeInfo,
+    TreeUpdate,
 };
-use accesskit_windows::SubclassingAdapter;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::HasWindowHandle;
 use std::{
-    cell::RefCell,
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
 };
-use windows::Win32::Foundation::HWND;
 
 const ROOT: NodeId = NodeId(0);
 type Handler = Rc<dyn Fn(ActionRequest, &mut Window, &mut App)>;
-struct Initial(Rc<RefCell<Option<TreeUpdate>>>);
-impl ActivationHandler for Initial {
-    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
-        self.0.borrow().clone()
-    }
-}
-struct Actions(async_channel::Sender<ActionRequest>);
-impl ActionHandler for Actions {
-    fn do_action(&mut self, request: ActionRequest) {
-        let _ = self.0.try_send(request);
-    }
-}
 
 struct Bridge {
-    adapter: SubclassingAdapter,
-    latest: Rc<RefCell<Option<TreeUpdate>>>,
+    /// None where the window system gives no handle to attach to; the window then works
+    /// as it would without a screen reader.
+    adapter: Option<adapter::Adapter>,
+    latest: adapter::Latest,
     nodes: Vec<(NodeId, Node)>,
     handlers: HashMap<NodeId, Handler>,
     focus: NodeId,
     occurrences: HashMap<NodeId, usize>,
+    /// The window's place on screen as last reported, in physical pixels.
+    bounds: Option<Rect>,
 }
 impl Global for Bridge {}
 
+/// Attaches the bridge. Call it before the window is first shown.
 pub fn install(w: &mut Window, cx: &mut Context<GitDesk>) {
-    let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(&*w)
-        .expect("window handle")
-        .as_raw()
-    else {
-        return;
-    };
-    let latest = Rc::new(RefCell::new(None));
+    let latest = adapter::Latest::default();
     let (send, recv) = async_channel::unbounded();
-    let adapter = SubclassingAdapter::new(
-        HWND(raw.hwnd.get() as _),
-        Initial(latest.clone()),
-        Actions(send),
-    );
+    let mut adapter = HasWindowHandle::window_handle(&*w).ok().and_then(|handle| {
+        adapter::Adapter::new(handle.as_raw(), latest.clone(), move |request| {
+            let _ = send.try_send(request);
+        })
+    });
+    if let Some(adapter) = &mut adapter {
+        adapter.window_active(w.is_window_active());
+    }
     cx.set_global(Bridge {
         adapter,
         latest,
@@ -59,7 +51,15 @@ pub fn install(w: &mut Window, cx: &mut Context<GitDesk>) {
         handlers: HashMap::new(),
         occurrences: HashMap::new(),
         focus: ROOT,
+        bounds: None,
     });
+    cx.observe_window_activation(w, |_, w, cx| {
+        let active = w.is_window_active();
+        if let Some(adapter) = &mut cx.global_mut::<Bridge>().adapter {
+            adapter.window_active(active);
+        }
+    })
+    .detach();
     cx.spawn_in(w, async move |_, cx| {
         while let Ok(request) = recv.recv().await {
             if cx
@@ -285,6 +285,22 @@ impl Element for Wrapped {
                     root.set_label("GitDesk");
                 }
                 bridge.nodes.push((ROOT, root));
+                if matches!(self.kind, Kind::Frame) {
+                    let (window, scale) = (w.bounds(), f64::from(w.scale_factor()));
+                    let val = |p: Pixels| f64::from(f32::from(p)) * scale;
+                    let place = Rect::new(
+                        val(window.left()),
+                        val(window.top()),
+                        val(window.right()),
+                        val(window.bottom()),
+                    );
+                    if bridge.bounds != Some(place) {
+                        bridge.bounds = Some(place);
+                        if let Some(adapter) = &mut bridge.adapter {
+                            adapter.window_bounds(place);
+                        }
+                    }
+                }
             }
             Kind::Control(control) => {
                 let b = bounds.intersect(&w.content_mask().bounds);
@@ -327,12 +343,10 @@ impl Element for Wrapped {
                 tree_id: TreeId::ROOT,
                 focus: bridge.focus,
             };
-            if bridge.latest.borrow().as_ref() == Some(&update) {
-                return;
-            }
-            *bridge.latest.borrow_mut() = Some(update.clone());
-            if let Some(events) = bridge.adapter.update_if_active(|| update) {
-                events.raise();
+            if bridge.latest.replace(&update)
+                && let Some(adapter) = &mut bridge.adapter
+            {
+                adapter.update(update);
             }
         }
     }

@@ -911,6 +911,67 @@ pub fn conflict_sides(root: &Path, path: &str) -> Result<(String, String)> {
     Ok((load(2)?, load(3)?))
 }
 
+/// Lines of a conflicted file the window shows.
+const WORKING_LINES: usize = 1200;
+
+/// A conflicted file as it is on disk, with Git's conflict markers still in it.
+#[derive(Default, PartialEq)]
+pub struct WorkingCopy {
+    /// The start of the file: at most `WORKING_LINES` lines and a preview's worth of bytes.
+    pub text: String,
+    /// Conflicts still marked in the whole file, not only in `text`.
+    pub conflicts: usize,
+    pub truncated: bool,
+}
+
+/// Which conflict marker a line is: `<` opens a conflict, `|` starts the common ancestor,
+/// `=` divides the two sides and `>` closes it. Git writes each as seven characters at the
+/// start of the line, followed by nothing or a space.
+pub fn conflict_marker(line: &str) -> Option<char> {
+    marker(line.as_bytes()).map(char::from)
+}
+
+fn marker(line: &[u8]) -> Option<u8> {
+    let mark = *line.first()?;
+    if !b"<|=>".contains(&mark) || line.len() < 7 || line[..7].iter().any(|byte| *byte != mark) {
+        return None;
+    }
+    let rest = &line[7..];
+    (rest.first() == Some(&b' ') || rest.iter().all(u8::is_ascii_whitespace)).then_some(mark)
+}
+
+/// Reads a conflicted file once, a line at a time: every line is counted, only the start of
+/// the file is kept. A side that deleted the file leaves nothing on disk, which reads as empty.
+pub fn working_copy(root: &Path, path: &str) -> WorkingCopy {
+    let mut copy = WorkingCopy::default();
+    let Ok(file) = std::fs::File::open(root.join(path)) else {
+        return copy;
+    };
+    let mut reader = BufReader::new(file);
+    let (mut line, mut kept, mut lines) = (Vec::new(), Vec::new(), 0);
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if marker(&line) == Some(b'<') {
+            copy.conflicts += 1;
+        }
+        if copy.truncated {
+            continue;
+        }
+        if lines == WORKING_LINES || kept.len() + line.len() > PREVIEW_BYTES {
+            copy.truncated = true;
+        } else {
+            kept.extend_from_slice(&line);
+            lines += 1;
+        }
+    }
+    copy.text = String::from_utf8_lossy(&kept).into_owned();
+    copy
+}
+
 pub fn line_patch(file_header: &str, hunk: &str, index: usize) -> Option<String> {
     let mut source = hunk.split_terminator('\n');
     let range = source
@@ -963,6 +1024,34 @@ pub fn line_patch(file_header: &str, hunk: &str, index: usize) -> Option<String>
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+    #[test]
+    fn a_conflicted_file_is_counted_whole_and_kept_only_in_part() {
+        // Look-alikes in ordinary text are not markers.
+        assert_eq!(conflict_marker("<<<<<<<< eight"), None);
+        assert_eq!(conflict_marker("<<<<<<<HEAD"), None);
+        assert_eq!(conflict_marker("======="), Some('='));
+        assert_eq!(conflict_marker("=======\r"), Some('='));
+        assert_eq!(conflict_marker(">>>>>>> topic"), Some('>'));
+        assert_eq!(conflict_marker("|||||||"), Some('|'));
+
+        let root = std::env::temp_dir().join(format!("gitdesk-working-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let conflict = "<<<<<<< HEAD\r\nours\r\n||||||| base\r\nold\r\n=======\r\ntheirs\r\n>>>>>>> topic\r\n";
+        let long = format!("{conflict}{}{conflict}", "line\n".repeat(WORKING_LINES));
+        std::fs::write(root.join("long.txt"), &long).unwrap();
+        let copy = working_copy(&root, "long.txt");
+        // The second conflict is past what is kept, and is still counted.
+        assert_eq!(copy.conflicts, 2);
+        assert!(copy.truncated);
+        assert_eq!(copy.text.lines().count(), WORKING_LINES);
+
+        std::fs::write(root.join("clean.txt"), "all resolved\n").unwrap();
+        let copy = working_copy(&root, "clean.txt");
+        assert_eq!((copy.conflicts, copy.truncated), (0, false));
+        assert_eq!(copy.text, "all resolved\n");
+        assert!(working_copy(&root, "deleted.txt") == WorkingCopy::default());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn exact_limits_are_complete_and_partial_lines_are_never_returned() {
         let lines = "a\n".repeat(PREVIEW_LINES);

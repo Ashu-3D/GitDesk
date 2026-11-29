@@ -30,6 +30,9 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
     let commits = &commits[..commits.len().min(if compact { 3 } else { 5 })];
     let ink = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
+    // Every length follows the text size, as the rest of the window does.
+    let scale = cx.theme().font_size / px(crate::BASE_TEXT);
+    let s = move |length: f32| px(length * scale);
     // This branch is drawn in the ink; a side branch that merged in is the quieter line.
     let head = ink;
     let side = muted;
@@ -37,17 +40,17 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
         .flex()
         .flex_col()
         .min_w_0()
-        .max_w(px(if compact { 130. } else { 205. }))
+        .max_w(s(if compact { 130. } else { 205. }))
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(s(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(readable("branch-path-heading", "Branch path")),
         )
         .child(
             div()
                 .one_line()
-                .text_size(px(12.))
+                .text_size(s(12.))
                 .text_color(muted)
                 .child(readable("branch-path-name", branch.to_owned())),
         );
@@ -57,7 +60,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
         .gap_3()
         .px_3()
         .py_1()
-        .rounded(px(3.))
+        .rounded(s(3.))
         .bg(cx.theme().secondary)
         .text_color(ink)
         .child(title);
@@ -77,13 +80,13 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
             let position = |i: usize| {
                 point(
                     b.origin.x + b.size.width * ((count - i) as f32 - 0.5) / count as f32,
-                    b.origin.y + px(if lanes[i] { 9. } else { 20. }),
+                    b.origin.y + s(if lanes[i] { 9. } else { 20. }),
                 )
             };
             for &(child, parent) in &edges {
                 let from = position(parent);
                 let to = position(child);
-                let mut p = PathBuilder::stroke(px(2.));
+                let mut p = PathBuilder::stroke(s(2.));
                 let mid = from.x + (to.x - from.x) * 0.46;
                 p.add_polygon(
                     &[
@@ -113,8 +116,8 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
                     .map(|n| {
                         let a = std::f32::consts::TAU * n as f32 / 20.;
                         point(
-                            center.x + px(radius * a.cos()),
-                            center.y + px(radius * a.sin()),
+                            center.x + s(radius * a.cos()),
+                            center.y + s(radius * a.sin()),
                         )
                     })
                     .collect::<Vec<_>>();
@@ -126,7 +129,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
         },
     )
     .w_full()
-    .h(px(25.));
+    .h(s(25.));
     let labels = div()
         .flex()
         .w_full()
@@ -142,7 +145,7 @@ pub fn strip(commits: &[Commit], branch: &str, compact: bool, cx: &App) -> Div {
                 .one_line()
                 .text_center()
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(11.))
+                .text_size(s(11.))
                 .text_color(if i == 0 { ink } else { muted })
                 .child(readable(format!("branch-node-{}", commit.id), label))
         }));

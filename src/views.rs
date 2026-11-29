@@ -1,5 +1,5 @@
 use super::*;
-use crate::controls::{Button, Input, OneLine, readable};
+use crate::controls::{Button, Input, KeyboardFocus, OneLine, readable};
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::ButtonVariants,
@@ -7,13 +7,26 @@ use gpui_component::{
     scroll::{Scrollable, ScrollableElement, Scrollbar},
 };
 
+/// Sizes in this file are written in pixels at the default text size and drawn in rems, so
+/// the whole window grows with the text size chosen in Settings. `gpui::px` stays for the
+/// few sizes that must not scale.
+fn px(pixels: f32) -> Rems {
+    rems(pixels / BASE_TEXT)
+}
+
+/// The same length in real pixels at the current text size, for measuring and comparing.
+fn scaled(pixels: f32, cx: &App) -> Pixels {
+    cx.theme().font_size * (pixels / BASE_TEXT)
+}
+
 /// The condensed face: headings and the fields of the label bar.
 const DISPLAY: &str = "Barlow Condensed";
 /// Height of one row in every list.
 const ROW: f32 = 35.;
 /// Text size and row height of code in a diff.
 const CODE_SIZE: f32 = 13.;
-const CODE_ROW: f32 = 22.;
+/// 24px, so each line's staging box is a 24px target.
+const CODE_ROW: f32 = 24.;
 /// The summary line Git tools show in full.
 const SUMMARY_LENGTH: usize = 72;
 /// Right padding of a scrolling list, so nothing sits under its scrollbar.
@@ -264,11 +277,9 @@ fn tally(value: impl Into<SharedString>, ink: Hsla, cx: &App) -> Div {
 /// Lines added and removed, in the two colours that mean only that.
 fn line_counts(lines: git::LineCount, selected: bool, cx: &App) -> Div {
     let theme = cx.theme();
-    // On an inverted row the two colours swap to the other theme's pair to stay readable.
-    let (added, removed) = match (selected, theme.is_dark()) {
-        (false, false) | (true, true) => (0x1a7f37, 0xc2281b),
-        _ => (0x5fcf80, 0xff8674),
-    };
+    // An inverted row has the other theme's background, so it takes the other theme's pair.
+    let pair = usize::from(selected != theme.is_dark());
+    let (added, removed) = (ADDED[pair], REMOVED[pair]);
     row()
         .gap_2()
         .flex_shrink_0()
@@ -435,11 +446,9 @@ fn status_box(change: char, selected: bool, cx: &App) -> Div {
 /// Background of a diff line and the colour of its sign.
 fn diff_colors(prefix: char, cx: &App) -> (Hsla, Hsla) {
     let theme = cx.theme();
-    let background = match (prefix, theme.is_dark()) {
-        ('+', false) => 0xe2f3e7,
-        ('-', false) => 0xfbe6e3,
-        ('+', true) => 0x12301d,
-        ('-', true) => 0x3a1a17,
+    let background = match prefix {
+        '+' => ADDED_ROW[usize::from(theme.is_dark())],
+        '-' => REMOVED_ROW[usize::from(theme.is_dark())],
         _ => return (theme.background, theme.muted_foreground),
     };
     (
@@ -466,7 +475,7 @@ impl GitDesk {
         let label = label.into();
         let button = Button::new(button_id)
             .named(label.clone())
-            .with_size(px(34.))
+            .with_size(scaled(34., cx))
             .h(px(34.))
             .px_3()
             .disabled(disabled);
@@ -1580,7 +1589,9 @@ impl GitDesk {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .max_w_full()
+                            // A long name leaves its folder room for an ellipsis, so the slash
+                            // never stands alone and reads as the root.
+                            .max_w(px(name_width - if folder.is_empty() { 0. } else { 26. }))
                             .one_line()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(filename.to_owned()),
@@ -1682,8 +1693,8 @@ impl GitDesk {
                     },
                 );
             }));
-        let short = viewport.height < px(740.);
-        let narrow = viewport.width < px(1080.);
+        let short = viewport.height < scaled(740., cx);
+        let narrow = viewport.width < scaled(1080., cx);
         let expanded = self.more_commit;
         // The column heads sit over the same columns as every row beneath them.
         let heads = row()
@@ -1745,7 +1756,8 @@ impl GitDesk {
                     .vertical_scrollbar(&self.file_scroll),
             );
         }
-        if repo.operation.is_none() && !repo.files.entries.is_empty() {
+        // A short window keeps the rows; the list head already says how many are staged.
+        if repo.operation.is_none() && !repo.files.entries.is_empty() && !short {
             files = files.child(
                 row()
                     .h(px(38.))
@@ -2073,6 +2085,101 @@ impl GitDesk {
             )
     }
 
+    /// A transfer on its way. Until Git says how far along it is, a block travels the track
+    /// at a steady pace; after that the fill eases to each new figure. With motion reduced,
+    /// only a reported figure shows, and it does not ease.
+    fn transfer_meter(&self, cx: &App) -> Option<Div> {
+        let meter = self.meter.as_ref().filter(|_| self.busy)?;
+        if meter.still && meter.fill.is_none() {
+            return None;
+        }
+        let track = div()
+            .flex_shrink_0()
+            .relative()
+            .overflow_hidden()
+            .w(px(160.))
+            .h(px(4.))
+            .bg(cx.theme().border);
+        let ink = div().h_full().bg(cx.theme().foreground);
+        let Some((from, to, since)) = meter.fill else {
+            const BLOCK: f32 = 0.3;
+            let pass = Meter::TRAVEL.as_millis();
+            let along = (meter.started.elapsed().as_millis() % pass) as f32 / pass as f32;
+            let left = relative(along * (1. + BLOCK) - BLOCK);
+            return Some(track.child(ink.absolute().top_0().left(left).w(relative(BLOCK))));
+        };
+        // Both ends come from the watcher, which is at most a moment behind the text beside
+        // the meter; mixing in the newer figure would start an ease from behind the fill.
+        let (from, to) = (f32::from(from) / 100., f32::from(to) / 100.);
+        let along = if meter.still || from >= to {
+            1.
+        } else {
+            (since.elapsed().as_secs_f32() / Meter::EASE.as_secs_f32()).min(1.)
+        };
+        // Fast at first, then settling: the figure is already true when the ease starts.
+        let eased = 1. - (1. - along).powi(5);
+        Some(track.child(ink.w(relative(from + (to - from) * eased))))
+    }
+
+    /// One of the three conflict panes: the current side, the incoming side or the working
+    /// copy. Only the rows in view are built, so a long file costs no more than a short one.
+    fn conflict_pane(&self, pane: usize, cx: &mut Context<Self>) -> Div {
+        const BARS: [&str; 3] = ["conflict-current-bar", "conflict-incoming-bar", "conflict-working-bar"];
+        let frame = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .font_family(cx.theme().mono_font_family.clone());
+        let Some(lists) = &self.details.conflict_lists else {
+            return frame;
+        };
+        let render = cx.processor(move |app, ix: usize, _, cx| {
+            app.conflict_row(pane, ix, cx).w_full().into_any_element()
+        });
+        frame
+            .child(list(lists[pane].clone(), render).size_full())
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(Scrollbar::vertical(&lists[pane]).id(BARS[pane])),
+            )
+    }
+
+    /// A line of a conflict pane. In the working copy, conflict regions sit on grey and their
+    /// marker lines are bold, so what is still to resolve stands out from the code around it.
+    fn conflict_row(&self, pane: usize, ix: usize, cx: &App) -> Div {
+        let row = |line: &str| diff_row(format!(" {line}"), &[Some(ix as u32 + 1)], cx);
+        if pane < 2 {
+            let Some((ours, theirs)) = &self.details.conflict else {
+                return div();
+            };
+            return row([ours, theirs][pane].lines().nth(ix).unwrap_or_default());
+        }
+        let mut inside = false;
+        for (index, line) in self.details.working.text.lines().enumerate() {
+            // Outside a conflict, a line of seven "=" is the file's own text.
+            let marker = git::conflict_marker(line).filter(|mark| inside || *mark == '<');
+            if index == ix {
+                return if marker.is_some() {
+                    row(line).bg(cx.theme().accent).font_weight(FontWeight::BOLD)
+                } else if inside {
+                    row(line).bg(cx.theme().muted)
+                } else {
+                    row(line)
+                };
+            }
+            match marker {
+                Some('<') => inside = true,
+                Some('>') => inside = false,
+                _ => {}
+            }
+        }
+        div()
+    }
+
     fn change_details(&self, repo: &git::Snapshot, narrow: bool, cx: &mut Context<Self>) -> Div {
         let Some((file, staged)) = &self.current_file else {
             if repo.files.entries.is_empty() {
@@ -2264,14 +2371,7 @@ impl GitDesk {
                     true,
                     false,
                     cx,
-                    move |app, w, cx| {
-                        app.confirm(
-                            "Stage this file as resolved? Check it for conflict markers first.",
-                            words(&["add", "--", &mark]),
-                            w,
-                            cx,
-                        );
-                    },
+                    move |app, w, cx| app.mark_resolved(mark.clone(), w, cx),
                 ))
                 .child(self.action(
                     "reveal-conflict",
@@ -2297,7 +2397,7 @@ impl GitDesk {
                     },
                 ));
         }
-        if let Some((ours, theirs)) = &self.details.conflict {
+        if self.details.conflict.is_some() {
             let rebasing = self.repo.as_ref().and_then(|repo| repo.operation) == Some("Rebase");
             let sides = [
                 (
@@ -2307,7 +2407,6 @@ impl GitDesk {
                     } else {
                         "Current branch"
                     },
-                    ours,
                 ),
                 (
                     "conflict-incoming",
@@ -2316,7 +2415,6 @@ impl GitDesk {
                     } else {
                         "Incoming changes"
                     },
-                    theirs,
                 ),
             ];
             return column()
@@ -2328,17 +2426,20 @@ impl GitDesk {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .children(sides.into_iter().map(|(id, label, lines)| {
+                        .children(sides.into_iter().map(|(id, label)| {
                             column()
                         .w_1_2()
                         .min_w_0()
+                        .min_h_0()
                         .border_r_1()
                         .border_color(cx.theme().border)
                         .child(
+                            // The label sits on the strip's centre line beside a 26px button.
                             row().bg(cx.theme().muted).flex_wrap()
                                 .justify_between()
+                                .py_1()
                                 .pr_2()
-                                .child(section(label, cx))
+                                .child(section(label, cx).py_0())
                                 .child(self.git_button(
                                 id,
                                 if id == "conflict-current" {
@@ -2356,24 +2457,17 @@ impl GitDesk {
                                     "--",
                                     &file.path,
                                 ]),
-                                Some(
-                                    "Replace the working copy of this file with the selected side?",
-                                ),
+                                Some(if id == "conflict-current" {
+                                    "Replace the file with this side's version? Edits you made to it are lost."
+                                } else {
+                                    "Replace the file with the incoming version? Edits you made to it are lost."
+                                }),
                                 cx,
-                            )),
+                            )
+                            .small()
+                            .h(px(26.))),
                         )
-                        .child(
-                            scroller(id)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .children(lines.lines().take(1200).enumerate().map(
-                                    |(index, line)| {
-                                        diff_row(
-                                            format!(" {line}"),
-                                            &[Some(index as u32 + 1)], cx,
-                                        )
-                                    },
-                                )),
-                        )
+                        .child(self.conflict_pane(usize::from(id != "conflict-current"), cx))
                         })),
                 )
                 .child(
@@ -2382,8 +2476,25 @@ impl GitDesk {
                         .min_h(px(95.))
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .child(section("Resolution · working tree diff", cx))
-                        .child(self.patch_view("resolution", false, false, cx)),
+                        .child(section(
+                            match self.details.working.conflicts {
+                                0 => "Working copy · no conflicts left".to_owned(),
+                                1 => "Working copy · 1 conflict left".to_owned(),
+                                n => format!("Working copy · {n} conflicts left"),
+                            },
+                            cx,
+                        ))
+                        .child(self.conflict_pane(2, cx))
+                        .children(
+                            if self.details.working.truncated {
+                                Some("This is the start of the file. Open the file to see the rest.")
+                            } else if self.details.working.text.is_empty() {
+                                Some("The file is not in the working tree.")
+                            } else {
+                                None
+                            }
+                            .map(|note| caption(note, cx).px_3().pb_2()),
+                        ),
                 );
         }
         let labels = if staged {
@@ -2466,17 +2577,17 @@ impl GitDesk {
                 .resolve_font(&font(cx.theme().mono_font_family.clone()));
             let advance = cx
                 .text_system()
-                .advance(font_id, px(CODE_SIZE), '0')
+                .advance(font_id, scaled(CODE_SIZE, cx), '0')
                 .map(|s| s.width)
-                .unwrap_or(px(9.));
+                .unwrap_or(scaled(9., cx));
             let single_gutter = key == "change-patch"
                 && self.current_file.as_ref().is_some_and(|(f, staged)| {
                     matches!(if *staged { f.index } else { f.work_tree }, 'A' | 'D' | '?')
                 });
             let gutters = if split || single_gutter { 1. } else { 2. };
             let side_width = advance * index.longest_columns as f32
-                + px(32. + 51. * gutters + if stage { 23. } else { 0. });
-            let width = if split { px(0.) } else { side_width };
+                + scaled(32. + 51. * gutters + if stage { 24. } else { 0. }, cx);
+            let width = if split { gpui::px(0.) } else { side_width };
             let x = &index.horizontal[mode];
             pane = pane.child(
                 div()
@@ -2615,7 +2726,7 @@ impl GitDesk {
             if !line.starts_with(['+', '-']) {
                 return row()
                     .gap_0()
-                    .child(div().w(px(23.)).flex_shrink_0())
+                    .child(div().w(px(24.)).flex_shrink_0())
                     .child(div().flex_1().min_w_0().child(content));
             }
             let offset = i - hunk.start - 1;
@@ -2627,7 +2738,7 @@ impl GitDesk {
                     Button::new(format!("line-{}-{h}-{offset}", self.details.title))
                         .ghost()
                         .p_0()
-                        .w(px(23.))
+                        .w(px(24.))
                         .h(px(CODE_ROW))
                         .disabled(self.busy)
                         .tooltip(format!(
@@ -2931,8 +3042,9 @@ impl GitDesk {
                     } else {
                         plural(repo.commits.len(), "commit", "commits")
                     },
+                    // The status bar already says when there is no upstream.
                     if repo.upstream.is_empty() {
-                        "No upstream".to_owned()
+                        String::new()
                     } else if repo.unpushed.is_empty() {
                         "All pushed".to_owned()
                     } else {
@@ -4388,17 +4500,55 @@ impl GitDesk {
                         .h(px(32.))
                     })
                     .collect::<Vec<_>>();
+                let chosen = TEXT_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+                let sizes = TEXT_SIZES
+                    .into_iter()
+                    .map(|percent| {
+                        let on = chosen == percent;
+                        let label = match percent {
+                            0 => "System".to_owned(),
+                            percent => format!("{percent}%"),
+                        };
+                        self.action(
+                            format!("text-size-{percent}"),
+                            label,
+                            false,
+                            false,
+                            cx,
+                            move |app, w, cx| app.set_text_size(percent, w, cx),
+                        )
+                        .custom(list_style(on, cx))
+                        .selection(on)
+                        .rounded(px(0.))
+                        .h(px(32.))
+                    })
+                    .collect::<Vec<_>>();
                 (
                     "Appearance",
-                    vec![setting(
-                        "Color theme",
-                        column()
-                            .child(row().child(segmented(cx).children(choices)))
-                            .child(caption(
-                                "System Default follows your operating system appearance.",
-                                cx,
-                            )),
-                    )],
+                    vec![
+                        setting(
+                            "Color theme",
+                            column()
+                                .child(row().child(segmented(cx).children(choices)))
+                                .child(caption(
+                                    "System Default follows your operating system appearance.",
+                                    cx,
+                                )),
+                        ),
+                        setting(
+                            "Text size",
+                            column()
+                                .child(row().child(segmented(cx).children(sizes)))
+                                .child(caption(
+                                    if cfg!(windows) {
+                                        "System follows Text size in Windows Accessibility settings."
+                                    } else {
+                                        "System matches your display scaling."
+                                    },
+                                    cx,
+                                )),
+                        ),
+                    ],
                 )
             }
             SettingsTab::Accounts => {
@@ -4739,7 +4889,7 @@ impl Render for GitDesk {
         let page = match (self.page, self.repo.as_ref()) {
             _ if welcome => self.welcome(cx),
             (Page::Repositories, _) => self.repositories(cx),
-            (Page::Settings, _) => self.settings(window.viewport_size().width < px(990.), cx),
+            (Page::Settings, _) => self.settings(window.viewport_size().width < scaled(990., cx), cx),
             (_, None) => empty(
                 "Open a repository",
                 "Use Open repository to select a Git working tree.",
@@ -4747,13 +4897,13 @@ impl Render for GitDesk {
             ),
             (Page::Changes, Some(repo)) => self.changes(repo, window.viewport_size(), cx),
             (Page::History, Some(repo)) => {
-                self.history(repo, window.viewport_size().width < px(990.), cx)
+                self.history(repo, window.viewport_size().width < scaled(990., cx), cx)
             }
             (Page::Branches, Some(repo)) => {
-                self.branches(repo, window.viewport_size().width < px(990.), cx)
+                self.branches(repo, window.viewport_size().width < scaled(990., cx), cx)
             }
             (Page::PullRequests, Some(repo)) => {
-                self.pulls(repo, window.viewport_size().width < px(990.), cx)
+                self.pulls(repo, window.viewport_size().width < scaled(990., cx), cx)
             }
         };
         // What Git last reported from a fetch, pull, push or clone that is still running.
@@ -4803,19 +4953,7 @@ impl Render for GitDesk {
                         },
                     )),
             )
-            .children(transfer.as_ref().and_then(|t| t.percent).map(|percent| {
-                div()
-                    .flex_shrink_0()
-                    .w(px(160.))
-                    .h(px(4.))
-                    .bg(cx.theme().border)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(f32::from(percent) / 100.))
-                            .bg(cx.theme().foreground),
-                    )
-            }))
+            .children(self.transfer_meter(cx))
             .children(route.map(|route| {
                 div()
                     .flex_shrink_0()
@@ -4827,7 +4965,20 @@ impl Render for GitDesk {
         let form = (self.page != Page::Repositories)
             .then(|| self.form_view(cx))
             .flatten();
+        // Keys need a focused element inside the window to reach Tab and the shortcuts. When
+        // the focused control has gone, the window itself takes focus.
+        if window.focused(cx).is_none() {
+            self.window_focus.focus(window);
+        }
         let mut layout = div()
+            .id("window")
+            .track_focus(&self.window_focus)
+            .capture_any_mouse_down(|_, window, cx| {
+                if cx.global::<KeyboardFocus>().0 {
+                    cx.set_global(KeyboardFocus(false));
+                    window.refresh();
+                }
+            })
             .relative()
             .flex()
             .size_full()
@@ -4841,7 +4992,7 @@ impl Render for GitDesk {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.toolbar(window.viewport_size().width < px(1100.), cx))
+                    .child(self.toolbar(window.viewport_size().width < scaled(1100., cx), cx))
                     .when(self.repo.is_some() && !welcome, |body| {
                         body.child(self.navigation(cx))
                     })
@@ -4919,16 +5070,10 @@ impl Render for GitDesk {
                         .bg(cx.theme().background)
                         .child(form),
                 );
-            #[cfg(windows)]
             let dialog = crate::accessibility::modal(dialog, self.form.as_ref().unwrap().title());
             layout = layout.child(dialog);
         }
-        #[cfg(windows)]
-        {
-            return crate::accessibility::frame(layout);
-        }
-        #[cfg(not(windows))]
-        layout
+        crate::accessibility::frame(layout)
     }
 }
 
@@ -5119,7 +5264,7 @@ impl PatchIndex {
         if !index.lines.is_empty() {
             index.lists = Some(
                 [index.lines.len() - index.first_visible, index.pairs.len()]
-                    .map(|n| ListState::new(n, ListAlignment::Top, px(64.))),
+                    .map(|n| ListState::new(n, ListAlignment::Top, gpui::px(64.))),
             );
         }
         index
@@ -5282,7 +5427,6 @@ fn diff_row_pair(line: String, gutters: &[Option<u32>], paired: Option<&str>, cx
             )
         }),
     ));
-    #[cfg(windows)]
     let content =
         crate::accessibility::label(content, format!("diff-line-{gutters:?}").into(), line);
     row()
