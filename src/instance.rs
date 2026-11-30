@@ -17,12 +17,28 @@ pub enum Arrival {
 }
 
 const FILE: &str = "instance";
+/// Held by the running GitDesk for as long as it runs. The system lets go of it when the
+/// process ends, even in a crash, so a record left by a GitDesk that has ended is known as
+/// such without trying its port, which on Windows takes a second when nothing listens.
+const LOCK: &str = "instance.lock";
 /// The running GitDesk's answer once it has taken a launch.
 const TAKEN: &str = "taken";
+
+fn lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK))
+}
 
 /// Hands `arrival` to the GitDesk recorded in `dir`. False when none answers, so this launch
 /// opens its own window.
 pub fn hand_over(dir: &Path, arrival: &Arrival) -> bool {
+    // Nobody holds the lock, so whatever GitDesk wrote the record has ended.
+    if lock_file(dir).is_ok_and(|lock| lock.try_lock().is_ok()) {
+        return false;
+    }
     let Ok(record) = std::fs::read_to_string(dir.join(FILE)) else {
         return false;
     };
@@ -59,6 +75,10 @@ pub fn listen(dir: &Path, sender: async_channel::Sender<Arrival>) -> std::io::Re
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let token = token();
     std::fs::create_dir_all(dir)?;
+    let lock = lock_file(dir)?;
+    // Another GitDesk starting at the same moment may hold it; launches still reach this one
+    // through the record.
+    let _ = lock.try_lock();
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     // Other users of the machine must not read the token. On Windows the settings
@@ -69,6 +89,7 @@ pub fn listen(dir: &Path, sender: async_channel::Sender<Arrival>) -> std::io::Re
         .open(dir.join(FILE))?
         .write_all(format!("{} {token}\n", listener.local_addr()?.port()).as_bytes())?;
     std::thread::spawn(move || {
+        let _held = lock;
         for stream in listener.incoming().flatten() {
             // A launch that never finishes its message must not hold up the next one.
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -157,5 +178,16 @@ mod tests {
         std::thread::spawn(move || drop(stray.accept()));
         assert!(!hand_over(&dir, &Arrival::Show));
         let _ = std::fs::remove_dir_all(dir);
+
+        // A record whose GitDesk has ended is passed over without trying its port.
+        let ended = std::env::temp_dir().join(format!("gitdesk-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&ended).unwrap();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        port.set_nonblocking(true).unwrap();
+        let record = format!("{} token\n", port.local_addr().unwrap().port());
+        std::fs::write(ended.join(FILE), record).unwrap();
+        assert!(!hand_over(&ended, &Arrival::Show));
+        assert!(port.accept().is_err(), "the port was tried");
+        let _ = std::fs::remove_dir_all(ended);
     }
 }

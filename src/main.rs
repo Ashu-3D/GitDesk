@@ -581,7 +581,9 @@ struct GitDesk {
     filter: Entity<InputState>,
     file_scroll: UniformListScrollHandle,
     history_scroll: UniformListScrollHandle,
-    commit_scroll: ScrollHandle,
+    commit_scroll: UniformListScrollHandle,
+    /// The branch list on Branches.
+    ref_scroll: UniformListScrollHandle,
     field: Entity<InputState>,
     field2: Entity<InputState>,
     clone_source: CloneSource,
@@ -851,7 +853,8 @@ impl GitDesk {
             filter,
             file_scroll: UniformListScrollHandle::new(),
             history_scroll: UniformListScrollHandle::new(),
-            commit_scroll: ScrollHandle::new(),
+            commit_scroll: UniformListScrollHandle::new(),
+            ref_scroll: UniformListScrollHandle::new(),
             field: cx.new(|cx| InputState::new(window, cx)),
             clone_search,
             clone_host: cx.new(|cx| InputState::new(window, cx).placeholder("github.example.com")),
@@ -1224,7 +1227,7 @@ impl GitDesk {
         }
         self.page = page;
         if page == Page::History {
-            self.commit_scroll = ScrollHandle::new();
+            self.commit_scroll = UniformListScrollHandle::new();
             self.load_avatars(window, cx);
         }
         self.show_repo_actions = false;
@@ -2786,27 +2789,39 @@ impl GitDesk {
             .clone()
             .filter(|_| self.page == Page::Changes);
         let work = cx.background_executor().spawn(async move {
-            let snapshot = git::snapshot(&root)?;
-            let file = selected.and_then(|(file, staged)| {
+            let read = |file: &git::FileChange, staged: bool| {
+                // A conflicted file shows its working copy, which an editor may have changed.
+                if file.has_conflict() {
+                    (None, Some(git::working_copy(&root, &file.path)))
+                } else {
+                    (git::diff(&root, file, staged, whitespace, whole).ok(), None)
+                }
+            };
+            // The file in view is read alongside the snapshot. The reading stands when the
+            // snapshot finds the file as it was, which is what the diff depends on.
+            let (snapshot, early) = std::thread::scope(|scope| {
+                let early = selected
+                    .as_ref()
+                    .map(|(file, staged)| (file, scope.spawn(move || read(file, *staged))));
+                let snapshot = git::snapshot(&root);
+                (snapshot, early.map(|(file, reading)| (file, reading.join())))
+            });
+            let snapshot = snapshot?;
+            let file = selected.as_ref().and_then(|(file, staged)| {
                 let file = snapshot.files.entries.iter().find(|entry| {
                     entry.path == file.path
-                        && if staged {
+                        && if *staged {
                             entry.has_staged()
                         } else {
                             entry.has_work()
                         }
                 })?;
-                Some((file, staged))
+                Some((file, *staged))
             });
-            // A conflicted file shows its working copy, which an editor may have changed.
-            let (diff, working) = match file {
-                Some((file, _)) if file.has_conflict() => {
-                    (None, Some(git::working_copy(&root, &file.path)))
-                }
-                Some((file, staged)) => {
-                    (git::diff(&root, file, staged, whitespace, whole).ok(), None)
-                }
-                None => (None, None),
+            let (diff, working) = match (file, early) {
+                (Some((file, _)), Some((was, Ok(reading)))) if file == was => reading,
+                (Some((file, staged)), _) => read(file, staged),
+                (None, _) => (None, None),
             };
             Ok::<_, String>((snapshot, diff, working))
         });
@@ -3609,6 +3624,8 @@ fn main() {
         }
         instance::Arrival::Show => None,
     };
+    // The repository is read while the window and its graphics start, which take about as long.
+    let opening = path.map(|path| std::thread::spawn(move || git::snapshot(&path)));
     // GitDesk attaches its own screen-reader bridge, so GPUI must not attach a second one.
     let application =
         Application::new_inaccessible(gpui_platform::current_platform(false)).with_assets(EmbeddedAssets);
@@ -3679,8 +3696,11 @@ fn main() {
             let view = cx.new(|cx| {
                 accessibility::install(window, cx);
                 let mut app = GitDesk::new(window, cx);
-                if let Some(path) = path {
-                    app.open(path, window, cx);
+                if let Some(reading) = opening {
+                    let read = move || {
+                        reading.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    };
+                    app.job("Opening repository…", window, cx, read, GitDesk::use_repo);
                 }
                 app.check_updates(true, cx);
                 cx.spawn_in(window, async move |view, cx| {

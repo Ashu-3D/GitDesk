@@ -84,13 +84,18 @@ pub struct ChangedFiles {
     pub staged_lines: Option<LineCount>,
 }
 
-/// What `git diff --numstat` reports per path. Binary files have no counts and are left out.
+/// What `git diff --numstat` reports per path. Binary files have no counts and are left out,
+/// and so are Git LFS files: LFS would read each one in full to compare it, which takes
+/// seconds for large ones, only for the lines of its pointer to be counted.
 fn line_counts(root: &Path, staged: bool) -> HashMap<String, LineCount> {
-    let mut args = vec!["diff", "--numstat", "-z", "--no-renames"];
+    // Without `--literal-pathspecs`, which would read the exclusion as a file name.
+    let mut command = git_loose(root);
+    command.args(["diff", "--numstat", "-z", "--no-renames"]);
     if staged {
-        args.push("--cached");
+        command.arg("--cached");
     }
-    let Ok(output) = git(root, &args) else {
+    command.args(["--", ":(exclude,attr:filter=lfs)"]);
+    let Ok(output) = command.output().map_err(|e| e.to_string()).and_then(|o| result(o, "git")) else {
         return HashMap::new();
     };
     output
@@ -116,8 +121,13 @@ impl ChangedFiles {
                 HashMap::new()
             }
         };
-        let staged = count(true, self.staged_count > 0);
-        let work = count(false, self.entries.iter().any(FileChange::has_work));
+        let (any_staged, any_work) = (self.staged_count > 0, self.entries.iter().any(FileChange::has_work));
+        // Two Git calls, run at once.
+        let (staged, work) = std::thread::scope(|scope| {
+            let staged = scope.spawn(|| count(true, any_staged));
+            let work = count(false, any_work);
+            (joined(staged), work)
+        });
         let mut total = (0, 0);
         self.lines = self
             .entries
@@ -788,25 +798,37 @@ fn worktree_status(output: &str) -> Vec<FileChange> {
         .collect()
 }
 
-fn operation(root: &Path) -> Option<&'static str> {
-    const STATES: [(&str, &str); 6] = [
-        ("rebase-merge", "Rebase"),
-        ("rebase-apply", "Rebase"),
-        ("MERGE_HEAD", "Merge"),
-        ("CHERRY_PICK_HEAD", "Cherry-pick"),
-        ("REVERT_HEAD", "Revert"),
-        ("BISECT_LOG", "Bisect"),
-    ];
-    // One Git call answers with a line for each marker, in the order asked.
-    let mut args = vec!["rev-parse"];
-    for (marker, _) in STATES {
+/// The file each operation leaves while it is under way, and what it is called.
+const OPERATIONS: [(&str, &str); 6] = [
+    ("rebase-merge", "Rebase"),
+    ("rebase-apply", "Rebase"),
+    ("MERGE_HEAD", "Merge"),
+    ("CHERRY_PICK_HEAD", "Cherry-pick"),
+    ("REVERT_HEAD", "Revert"),
+    ("BISECT_LOG", "Bisect"),
+];
+
+/// The top of the work tree that holds `dir`, the folder of Git's files that all its work
+/// trees share, and the operation under way, from one Git call.
+fn locate(dir: &Path) -> Result<(PathBuf, PathBuf, Option<&'static str>)> {
+    let mut args = vec!["rev-parse", "--show-toplevel", "--git-common-dir"];
+    for (marker, _) in OPERATIONS {
         args.extend(["--git-path", marker]);
     }
-    let locations = git(root, &args).ok()?;
-    locations
-        .lines()
-        .zip(STATES)
-        .find_map(|(location, (_, label))| root.join(location).exists().then_some(label))
+    let output = git(dir, &args)?;
+    let mut lines = output.lines();
+    let root = PathBuf::from(lines.next().unwrap_or_default());
+    // Git names its own folders relative to the folder it ran in.
+    let common = dir.join(lines.next().unwrap_or_default());
+    let operation = lines
+        .zip(OPERATIONS)
+        .find_map(|(location, (_, label))| dir.join(location).exists().then_some(label));
+    Ok((root, common, operation))
+}
+
+#[cfg(test)]
+fn operation(root: &Path) -> Option<&'static str> {
+    locate(root).ok()?.2
 }
 
 fn display_remote(remote: &str) -> String {
@@ -832,126 +854,169 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
             name.to_string_lossy()
         ));
     }
-    let output = git(path, &["rev-parse", "--show-toplevel"])?;
-    let root = PathBuf::from(output.trim_end_matches(['\r', '\n']));
-    let head = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
-    let branch = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .map(|v| v.trim_end().to_owned())
-        .or_else(|_| {
-            git(&root, &["rev-parse", "--short", "HEAD"])
-                .map(|v| format!("Detached at {}", v.trim_end()))
-        })?;
-    let upstream = git(
-        &root,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .map(|v| v.trim_end().to_owned())
-    .unwrap_or_default();
-    let mut counts = (0, 0);
-    if !upstream.is_empty() {
-        let output = git(
-            &root,
-            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-        )?;
-        let mut fields = output.split_whitespace().filter_map(|v| v.parse().ok());
-        counts = (
-            fields.next().unwrap_or_default(),
-            fields.next().unwrap_or_default(),
-        );
+    // A folder that holds `.git` is the top of its work tree, so the other calls need not
+    // wait for Git to say where the top is. Any other folder is looked up first.
+    let mut early = if path.join(".git").exists() { None } else { Some(locate(path)?) };
+    loop {
+        if let Some(snapshot) = read_snapshot(path, early.as_ref())? {
+            return Ok(snapshot);
+        }
+        // The folder was not the top after all, as with `core.worktree`.
+        early = Some(locate(path)?);
     }
-    let mut commits = Vec::new();
-    if head.is_some() {
-        let output = git(
-            &root,
-            &[
-                "log",
-                "-n",
-                "200",
-                "-z",
-                "--topo-order",
-                "--format=%H%x00%h%x00%an%x00%as%x00%s%x00%P",
-            ],
-        )?;
-        commits = output
-            .split_terminator('\0')
-            .collect::<Vec<_>>()
-            .chunks_exact(6)
-            .map(|fields| Commit {
-                id: fields[0].to_owned(),
-                short: fields[1].to_owned(),
-                author: fields[2].to_owned(),
-                date: fields[3].to_owned(),
-                subject: fields[4].to_owned(),
-                parents: fields[5].split_whitespace().map(str::to_owned).collect(),
+}
+
+/// Reads the repository in the folder `path` names, which `early` locates when it has been
+/// looked up already. Without it, `path` must be the top of the work tree, and `None` says
+/// it was not.
+fn read_snapshot(
+    path: &Path,
+    early: Option<&(PathBuf, PathBuf, Option<&'static str>)>,
+) -> Result<Option<Snapshot>> {
+    let dir = early.map_or(path, |(root, ..)| root.as_path());
+    // Starting Git is most of what each call costs, so the calls that do not wait on one
+    // another's answers run at once. Their answers are read in the order the calls used to
+    // run, so the same failure is reported first.
+    std::thread::scope(|scope| {
+        let root = dir;
+        let located = early.is_none().then(|| scope.spawn(move || locate(path)));
+        let run = |args: &'static [&'static str]| scope.spawn(move || git(root, args));
+        let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let symbolic = run(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let upstream = run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+        // These two mean something only with an upstream, and are asked before it is known.
+        let counted = run(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]);
+        let ahead = run(&["rev-list", "-n", "200", "@{upstream}..HEAD"]);
+        let log = run(&[
+            "log",
+            "-n",
+            "200",
+            "-z",
+            "--topo-order",
+            "--format=%H%x00%h%x00%an%x00%as%x00%s%x00%P",
+        ]);
+        let files = scope.spawn(move || -> Result<ChangedFiles> {
+            let status = git(
+                root,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--no-renames",
+                ],
+            )?;
+            let mut files = ChangedFiles::new(worktree_status(&status));
+            files.count_lines(root);
+            Ok(files)
+        });
+        let stashes = run(&["stash", "list", "--format=%gd%x09%gs"]);
+        let refs = scope.spawn(move || ref_lists(root));
+        let moves = run(&["reflog", "-n", "500", "--format=%gs", "HEAD"]);
+        let origin = run(&["remote", "get-url", "origin"]);
+        let worktrees = run(&["worktree", "list", "--porcelain"]);
+
+        let (top, common, operation) = match located {
+            Some(located) => joined(located)?,
+            None => early.cloned().expect("looked up before"),
+        };
+        if top != dir {
+            return Ok(None);
+        }
+        let head = joined(head).ok();
+        let branch = joined(symbolic)
+            .map(|v| v.trim_end().to_owned())
+            .or_else(|_| {
+                git(root, &["rev-parse", "--short", "HEAD"])
+                    .map(|v| format!("Detached at {}", v.trim_end()))
+            })?;
+        let upstream = joined(upstream)
+            .map(|v| v.trim_end().to_owned())
+            .unwrap_or_default();
+        let counted = joined(counted);
+        let mut counts = (0, 0);
+        if !upstream.is_empty() {
+            let output = counted?;
+            let mut fields = output.split_whitespace().filter_map(|v| v.parse().ok());
+            counts = (
+                fields.next().unwrap_or_default(),
+                fields.next().unwrap_or_default(),
+            );
+        }
+        let log = joined(log);
+        let mut commits = Vec::new();
+        if head.is_some() {
+            commits = log?
+                .split_terminator('\0')
+                .collect::<Vec<_>>()
+                .chunks_exact(6)
+                .map(|fields| Commit {
+                    id: fields[0].to_owned(),
+                    short: fields[1].to_owned(),
+                    author: fields[2].to_owned(),
+                    date: fields[3].to_owned(),
+                    subject: fields[4].to_owned(),
+                    parents: fields[5].split_whitespace().map(str::to_owned).collect(),
+                })
+                .collect();
+        }
+        let files = joined(files)?;
+        let stashes = lines(joined(stashes)?)
+            .into_iter()
+            .filter_map(|line| {
+                let (reference, subject) = line.split_once('\t')?;
+                Some((reference.to_owned(), subject.to_owned()))
             })
             .collect();
-    }
-    let status = git(
-        &root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ],
-    )?;
-    let stashes = lines(git(&root, &["stash", "list", "--format=%gd%x09%gs"])?)
-        .into_iter()
-        .filter_map(|line| {
-            let (reference, subject) = line.split_once('\t')?;
-            Some((reference.to_owned(), subject.to_owned()))
-        })
-        .collect();
-    let mut files = ChangedFiles::new(worktree_status(&status));
-    files.count_lines(&root);
-    let unpushed = if counts.0 > 0 {
-        lines(git(&root, &["rev-list", "-n", "200", "@{upstream}..HEAD"])?)
+        let ahead = joined(ahead);
+        let unpushed = if counts.0 > 0 {
+            lines(ahead?).into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        let (local, remote, tags) = joined(refs)?;
+        let unpushed_tags = read_queue(&common.join(TAG_QUEUE))
             .into_iter()
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let (local, remote, tags) = ref_lists(&root)?;
-    let unpushed_tags = queued_tags(&root)
-        .into_iter()
-        .filter(|name| tags.iter().any(|(tag, _)| tag == name))
-        .collect();
-    let recent = recent_branches(&root, &local, &branch);
-    Ok(Snapshot {
-        unpushed_tags,
-        recent,
-        branch,
-        upstream,
-        origin: git(&root, &["remote", "get-url", "origin"])
+            .filter(|name| tags.iter().any(|(tag, _)| tag == name))
+            .collect();
+        let recent = recent_branches(&joined(moves).unwrap_or_default(), &local, &branch);
+        let origin = joined(origin)
             .ok()
-            .map(|origin| display_remote(origin.trim_end())),
-        ahead: counts.0,
-        behind: counts.1,
-        commits,
-        stashes,
-        files,
-        unpushed,
-        local,
-        remote,
-        tags,
-        worktrees: lines(git(&root, &["worktree", "list", "--porcelain"])?)
+            .map(|origin| display_remote(origin.trim_end()));
+        let worktrees = lines(joined(worktrees)?)
             .into_iter()
             .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
-            .collect(),
-        operation: operation(&root),
-        root,
+            .collect();
+        Ok(Some(Snapshot {
+            unpushed_tags,
+            recent,
+            branch,
+            upstream,
+            origin,
+            ahead: counts.0,
+            behind: counts.1,
+            commits,
+            stashes,
+            files,
+            unpushed,
+            local,
+            remote,
+            tags,
+            worktrees,
+            operation,
+            root: top,
+        }))
     })
 }
 
-/// Up to five local branches last switched to, newest first, apart from `current`.
-fn recent_branches(root: &Path, local: &[String], current: &str) -> Vec<String> {
-    let moves = git(root, &["reflog", "-n", "500", "--format=%gs", "HEAD"]).unwrap_or_default();
+/// What a thread started in a scope returned. A panic there carries on here.
+fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Up to five local branches last switched to, newest first, apart from `current`, from the
+/// subjects of HEAD's reflog.
+fn recent_branches(moves: &str, local: &[String], current: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for line in moves.lines() {
         let Some((from, to)) = line
@@ -975,16 +1040,20 @@ fn recent_branches(root: &Path, local: &[String], current: &str) -> Vec<String> 
 }
 
 /// Where GitDesk notes the tags it made that are still to be pushed, beside Git's own files.
+const TAG_QUEUE: &str = "gitdesk-tags-to-push";
+
 fn tag_queue(root: &Path) -> Result<PathBuf> {
     let common = git(root, &["rev-parse", "--git-common-dir"])?;
-    Ok(root.join(common.trim_end()).join("gitdesk-tags-to-push"))
+    Ok(root.join(common.trim_end()).join(TAG_QUEUE))
 }
 
 /// The tags made in GitDesk that the next push sends.
 pub fn queued_tags(root: &Path) -> Vec<String> {
-    tag_queue(root)
-        .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok())
+    tag_queue(root).map(|file| read_queue(&file)).unwrap_or_default()
+}
+
+fn read_queue(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
         .map(|text| text.lines().filter(|name| !name.is_empty()).map(str::to_owned).collect())
         .unwrap_or_default()
 }

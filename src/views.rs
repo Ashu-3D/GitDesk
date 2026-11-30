@@ -170,6 +170,19 @@ fn line_counts_width(lines: git::LineCount) -> f32 {
     let width = |count: u32| (grouped_count(count as usize).len() + 1) as f32 * advance;
     (width(lines.0) + if lines.1 > 0 { 8. + width(lines.1) } else { 0. }).ceil()
 }
+const RECENT_BRANCHES: &str = "Recent branches";
+const LOCAL_BRANCHES: &str = "Local branches";
+const REMOTE_BRANCHES: &str = "Remote branches";
+
+/// One line of the branch list. A branch is named by its group and its place in that group.
+/// Every line is a row tall, so the list builds only the lines in view.
+enum RefLine {
+    Heading(SharedString),
+    Branch { group: &'static str, remote: bool, index: usize },
+    Worktree(usize),
+    Stash(usize),
+}
+
 /// One line of a page's list: a hairline below it, inverted while it is the selected one.
 fn list_row(selected: bool, cx: &App) -> Div {
     let theme = cx.theme();
@@ -3642,186 +3655,206 @@ impl GitDesk {
 
     /// History is the tracking record: one stop per commit on a single track. A filled stop
     /// has reached the remote; a hollow one is still local.
-    fn history(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
+    /// One commit in History's list. Only the rows in view are built.
+    fn commit_row(&self, repo: &git::Snapshot, ix: usize, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         const STOP: f32 = 52.;
-        let query = self.filter.read(cx).value().to_lowercase();
-        let mut list = column()
-            .id("history-list")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.commit_scroll);
-        let mut matches = 0;
+        let commit = &repo.commits[ix];
         let last = repo.commits.len().saturating_sub(1);
-        for (ix, commit) in repo.commits.iter().enumerate().filter(|(_, c)| {
-            [&c.subject, &c.author, &c.short]
-                .iter()
-                .any(|value| value.to_lowercase().contains(&query))
-        }) {
-            matches += 1;
-            let entry = commit.clone();
-            let active = self.history_id.as_ref() == Some(&commit.id)
-                || self.history_run.contains(&commit.id);
-            let local = repo.unpushed.contains(&commit.id);
-            let (ink, quiet) = row_inks(active, cx);
-            let paper = if active {
-                cx.theme().foreground
-            } else {
-                cx.theme().background
-            };
-            // The track runs through the row; it starts at the newest stop and ends at the oldest.
-            let track = div()
-                .relative()
-                .w(px(22.))
-                .h(px(STOP))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(10.))
-                        .w(px(2.))
-                        .top(px(if ix == 0 { STOP / 2. } else { 0. }))
-                        .bottom(px(if ix == last { STOP / 2. } else { 0. }))
-                        .bg(ink),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(5.))
-                        .top(px(STOP / 2. - 6.))
-                        .size(px(12.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(ink)
-                        .bg(if local { paper } else { ink }),
-                );
-            // A commit in the selection drags the whole selection with it.
-            let dragged = if self.history_run.len() > 1 && self.history_run.contains(&commit.id) {
-                DraggedCommits {
-                    ids: self.history_run.clone(),
-                    label: plural(self.history_run.len(), "commit", "commits").into(),
-                }
-            } else {
-                DraggedCommits { ids: vec![commit.id.clone()], label: commit.subject.clone().into() }
-            };
-            let zones = cx.has_active_drag().then(|| {
-                let zone = |name: &str, landing: Landing| {
-                    let target = commit.id.clone();
-                    div()
-                        .id(SharedString::from(format!("drop-{name}-{ix}")))
-                        .w_full()
-                        .on_drop(cx.listener(move |app, dragged: &DraggedCommits, w, cx| {
-                            app.drop_commits(&dragged.ids, &target, landing, w, cx)
-                        }))
-                };
-                let edge = cx.theme().foreground;
+        let entry = commit.clone();
+        let active = self.history_id.as_ref() == Some(&commit.id)
+            || self.history_run.contains(&commit.id);
+        let local = repo.unpushed.contains(&commit.id);
+        let (ink, quiet) = row_inks(active, cx);
+        let paper = if active {
+            cx.theme().foreground
+        } else {
+            cx.theme().background
+        };
+        // The track runs through the row; it starts at the newest stop and ends at the oldest.
+        let track = div()
+            .relative()
+            .w(px(22.))
+            .h(px(STOP))
+            .flex_shrink_0()
+            .child(
                 div()
                     .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .child(zone("above", Landing::Above).h(px(STOP / 4.)).drag_over::<DraggedCommits>(move |style, _, _, _| {
-                        style.border_t_4().border_color(edge)
-                    }))
-                    .child(zone("into", Landing::Into).flex_1().drag_over::<DraggedCommits>(move |style, _, _, _| {
-                        style.border_2().border_color(edge)
-                    }))
-                    .child(zone("below", Landing::Below).h(px(STOP / 4.)).drag_over::<DraggedCommits>(move |style, _, _, _| {
-                        style.border_b_4().border_color(edge)
-                    }))
-            });
-            let button =
-                Button::new(format!("commit-{ix}"))
-                    .tooltip(commit.subject.clone())
-                    .named(if local {
-                        format!("{}, not pushed", commit.subject)
-                    } else {
-                        commit.subject.clone()
-                    })
-                    .option(active)
-                    .map(|b| list_style(b, active, cx))
-                    .disabled(self.busy)
-                    .justify_start()
-                    .w_full()
-                    .h(px(STOP))
-                    .pl_3()
-                    .pr(px(GUTTER))
-                    .rounded(px(0.))
-                    .child(
-                        row()
-                            .w(px(row_text(compact, 12. + GUTTER)))
-                            .gap_3()
-                            .child(track)
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .one_line()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(commit.subject.clone()),
-                                    )
-                                    .child(
-                                        row()
-                                            .gap_2()
-                                            .text_size(px(12.))
-                                            .text_color(quiet)
-                                            .children(self.avatars.get(&commit.id).map(|face| {
-                                                img(face.clone()).size(px(16.)).rounded_full().flex_shrink_0()
-                                            }))
-                                            .child(div().flex_1().min_w_0().one_line().child(
-                                                if local {
-                                                    format!(
-                                                        "{} · {} · not pushed",
-                                                        commit.author, commit.date
-                                                    )
-                                                } else {
-                                                    format!("{} · {}", commit.author, commit.date)
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .font_family(
-                                                        cx.theme().mono_font_family.clone(),
-                                                    )
-                                                    .child(commit.short.clone()),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .on_click(cx.listener(move |app, click: &ClickEvent, w, cx| {
-                        // With Shift, every commit from the selected one to this one is taken;
-                        // with Ctrl, this one is added to the selection or taken out of it.
-                        let from = app.history_id.clone().filter(|_| click.modifiers().shift);
-                        if app.bisect_bad.is_none() && click.modifiers().secondary(cx) {
-                            app.toggle_commit(&entry.id, w, cx);
-                            return;
-                        }
-                        match from.filter(|_| app.bisect_bad.is_none()) {
-                            Some(from) => app.select_run(&from, &entry.id, w, cx),
-                            None => app.select_commit(&entry, w, cx),
-                        }
-                    }));
-            list = list.child(
+                    .left(px(10.))
+                    .w(px(2.))
+                    .top(px(if ix == 0 { STOP / 2. } else { 0. }))
+                    .bottom(px(if ix == last { STOP / 2. } else { 0. }))
+                    .bg(ink),
+            )
+            .child(
                 div()
-                    .id(SharedString::from(format!("commit-drag-{ix}")))
-                    .relative()
-                    .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    .child(button)
-                    .children(zones),
+                    .absolute()
+                    .left(px(5.))
+                    .top(px(STOP / 2. - 6.))
+                    .size(px(12.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ink)
+                    .bg(if local { paper } else { ink }),
             );
-        }
-        if matches == 0 {
-            list = list.child(section(
+        // A commit in the selection drags the whole selection with it.
+        let dragged = if self.history_run.len() > 1 && self.history_run.contains(&commit.id) {
+            DraggedCommits {
+                ids: self.history_run.clone(),
+                label: plural(self.history_run.len(), "commit", "commits").into(),
+            }
+        } else {
+            DraggedCommits { ids: vec![commit.id.clone()], label: commit.subject.clone().into() }
+        };
+        let zones = cx.has_active_drag().then(|| {
+            let zone = |name: &str, landing: Landing| {
+                let target = commit.id.clone();
+                div()
+                    .id(SharedString::from(format!("drop-{name}-{ix}")))
+                    .w_full()
+                    .on_drop(cx.listener(move |app, dragged: &DraggedCommits, w, cx| {
+                        app.drop_commits(&dragged.ids, &target, landing, w, cx)
+                    }))
+            };
+            let edge = cx.theme().foreground;
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .child(zone("above", Landing::Above).h(px(STOP / 4.)).drag_over::<DraggedCommits>(move |style, _, _, _| {
+                    style.border_t_4().border_color(edge)
+                }))
+                .child(zone("into", Landing::Into).flex_1().drag_over::<DraggedCommits>(move |style, _, _, _| {
+                    style.border_2().border_color(edge)
+                }))
+                .child(zone("below", Landing::Below).h(px(STOP / 4.)).drag_over::<DraggedCommits>(move |style, _, _, _| {
+                    style.border_b_4().border_color(edge)
+                }))
+        });
+        let button =
+            Button::new(format!("commit-{ix}"))
+                .tooltip(commit.subject.clone())
+                .named(if local {
+                    format!("{}, not pushed", commit.subject)
+                } else {
+                    commit.subject.clone()
+                })
+                .option(active)
+                .map(|b| list_style(b, active, cx))
+                .disabled(self.busy)
+                .justify_start()
+                .w_full()
+                .h(px(STOP))
+                .pl_3()
+                .pr(px(GUTTER))
+                .rounded(px(0.))
+                .child(
+                    row()
+                        .w(px(row_text(compact, 12. + GUTTER)))
+                        .gap_3()
+                        .child(track)
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .one_line()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(commit.subject.clone()),
+                                )
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .text_size(px(12.))
+                                        .text_color(quiet)
+                                        .children(self.avatars.get(&commit.id).map(|face| {
+                                            img(face.clone()).size(px(16.)).rounded_full().flex_shrink_0()
+                                        }))
+                                        .child(div().flex_1().min_w_0().one_line().child(
+                                            if local {
+                                                format!(
+                                                    "{} · {} · not pushed",
+                                                    commit.author, commit.date
+                                                )
+                                            } else {
+                                                format!("{} · {}", commit.author, commit.date)
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(
+                                                    cx.theme().mono_font_family.clone(),
+                                                )
+                                                .child(commit.short.clone()),
+                                        ),
+                                ),
+                        ),
+                )
+                .on_click(cx.listener(move |app, click: &ClickEvent, w, cx| {
+                    // With Shift, every commit from the selected one to this one is taken;
+                    // with Ctrl, this one is added to the selection or taken out of it.
+                    let from = app.history_id.clone().filter(|_| click.modifiers().shift);
+                    if app.bisect_bad.is_none() && click.modifiers().secondary(cx) {
+                        app.toggle_commit(&entry.id, w, cx);
+                        return;
+                    }
+                    match from.filter(|_| app.bisect_bad.is_none()) {
+                        Some(from) => app.select_run(&from, &entry.id, w, cx),
+                        None => app.select_commit(&entry, w, cx),
+                    }
+                }));
+        div()
+            .id(SharedString::from(format!("commit-drag-{ix}")))
+            .relative()
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .child(button)
+            .children(zones)
+    }
+
+    fn history(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
+        let query = self.filter.read(cx).value().to_lowercase();
+        let shown: Vec<usize> = repo
+            .commits
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                [&c.subject, &c.author, &c.short]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&query))
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        let matches = shown.len();
+        let list = if matches == 0 {
+            section(
                 if repo.commits.is_empty() {
                     "No commits yet"
                 } else {
                     "No matching commits"
                 },
                 cx,
-            ));
-        }
+            )
+            .into_any_element()
+        } else {
+            // Only the rows in view are built, so a long history costs no more than a short one.
+            let render = cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                let Some(repo) = app.repo.as_ref() else {
+                    return Vec::new();
+                };
+                shown
+                    .get(range)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|&ix| app.commit_row(repo, ix, compact, cx))
+                    .collect()
+            });
+            uniform_list("history-list", matches, render)
+                .track_scroll(&self.commit_scroll)
+                .size_full()
+                .into_any_element()
+        };
         let sidebar = sidebar(compact, cx)
             .child(
                 self.list_head(
@@ -4316,33 +4349,22 @@ impl GitDesk {
             .child(detail)
     }
 
-    fn branches(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
-        let query = self.filter.read(cx).value().to_lowercase();
+    /// One line of the branch list: a heading, a branch, a worktree or a stash.
+    fn ref_line(&self, repo: &git::Snapshot, line: &RefLine, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         // The picked worktree, for as long as it is still one of the repository's.
         let worktree = self
             .worktree_selection
             .as_ref()
             .filter(|path| repo.worktrees.contains(path));
-        let mut list = scroller("ref-list");
-        let mut matched = false;
-        // Recent branches lead while nothing is being searched for.
-        let recent: &[String] = if query.is_empty() { &repo.recent } else { &[] };
-        for (group, remote, names) in [
-            ("Recent branches", false, recent),
-            ("Local branches", false, repo.local.as_slice()),
-            ("Remote branches", true, repo.remote.as_slice()),
-        ] {
-            let mut names = names
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| name.to_lowercase().contains(&query))
-                .peekable();
-            if names.peek().is_none() {
-                continue;
-            }
-            matched = true;
-            list = list.child(section(group, cx));
-            for (index, name) in names {
+        match *line {
+            RefLine::Heading(ref label) => section(label.clone(), cx).h(px(ROW)).into_any_element(),
+            RefLine::Branch { group, remote, index } => {
+                let names = match group {
+                    RECENT_BRANCHES => &repo.recent,
+                    LOCAL_BRANCHES => &repo.local,
+                    _ => &repo.remote,
+                };
+                let name = &names[index];
                 let branch = name.clone();
                 let active = self.branch_selection.as_ref().map_or(
                     !remote
@@ -4368,99 +4390,148 @@ impl GitDesk {
                         cx.notify();
                     },
                 );
-                list = list.child(
-                    list_row(active, cx)
-                        .child(div().flex_1().min_w_0().child(button))
-                        .when(current, |line| {
-                            line.child(
-                                div()
-                                    .w(px(TAG))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .text_size(px(12.))
-                                    .text_color(quiet)
-                                    .child("Current"),
-                            )
-                        }),
-                );
+                list_row(active, cx)
+                    .h(px(ROW))
+                    .child(div().flex_1().min_w_0().child(button))
+                    .when(current, |line| {
+                        line.child(
+                            div()
+                                .w(px(TAG))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(12.))
+                                .text_color(quiet)
+                                .child("Current"),
+                        )
+                    })
+                    .into_any_element()
+            }
+            RefLine::Worktree(index) => {
+                let path = &repo.worktrees[index];
+                let picked = path.clone();
+                let active = worktree == Some(path);
+                list_row(active, cx)
+                    .h(px(ROW))
+                    .child(div().flex_1().min_w_0().child(self.row_action(
+                        format!("worktree-{index}"),
+                        folder_name(path),
+                        row_text(compact, 24. + 12.),
+                        active,
+                        cx,
+                        move |app, _, cx| {
+                            app.worktree_selection = Some(picked.clone());
+                            app.stash_selection = None;
+                            app.branch_selection = None;
+                            app.details = Details::default();
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element()
+            }
+            RefLine::Stash(index) => {
+                let (reference, title) = &repo.stashes[index];
+                let stash = reference.clone();
+                let subject = title.clone();
+                let active = self.stash_selection.as_ref() == Some(reference);
+                list_row(active, cx)
+                    .h(px(ROW))
+                    .child(div().flex_1().min_w_0().child(self.row_action(
+                        format!("stash-{index}"),
+                        title.clone(),
+                        row_text(compact, 24. + 12.),
+                        active,
+                        cx,
+                        move |app, w, cx| {
+                            let reference = stash.clone();
+                            app.stash_selection = Some(reference.clone());
+                            app.worktree_selection = None;
+                            app.branch_selection = None;
+                            app.inspect(subject.clone(), w, cx, move |root| {
+                                git::preview(
+                                    root,
+                                    &[
+                                        "stash",
+                                        "show",
+                                        "--include-untracked",
+                                        "--patch",
+                                        &reference,
+                                    ],
+                                )
+                            });
+                        },
+                    )))
+                    .into_any_element()
             }
         }
-        if !matched {
-            list = list.child(section(
+    }
+
+    fn branches(&self, repo: &git::Snapshot, compact: bool, cx: &mut Context<Self>) -> Div {
+        let query = self.filter.read(cx).value().to_lowercase();
+        // The picked worktree, for as long as it is still one of the repository's.
+        let worktree = self
+            .worktree_selection
+            .as_ref()
+            .filter(|path| repo.worktrees.contains(path));
+        let mut lines = Vec::new();
+        // Recent branches lead while nothing is being searched for.
+        let recent: &[String] = if query.is_empty() { &repo.recent } else { &[] };
+        for (group, remote, names) in [
+            (RECENT_BRANCHES, false, recent),
+            (LOCAL_BRANCHES, false, repo.local.as_slice()),
+            (REMOTE_BRANCHES, true, repo.remote.as_slice()),
+        ] {
+            let mut names = names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| name.to_lowercase().contains(&query))
+                .map(|(index, _)| RefLine::Branch { group, remote, index })
+                .peekable();
+            if names.peek().is_none() {
+                continue;
+            }
+            lines.push(RefLine::Heading(group.into()));
+            lines.extend(names);
+        }
+        if lines.is_empty() {
+            lines.push(RefLine::Heading(
                 if query.is_empty() {
                     "No branches yet"
                 } else {
                     "No matching branches"
-                },
-                cx,
+                }
+                .into(),
             ));
         }
         if self.show_branch_tools {
-            list = list.child(section(
-                plural(repo.worktrees.len(), "worktree", "worktrees"),
-                cx,
-            ));
-            for (index, path) in repo.worktrees.iter().enumerate() {
-                let picked = path.clone();
-                let active = worktree == Some(path);
-                list = list.child(
-                    list_row(active, cx).child(div().flex_1().min_w_0().child(
-                        self.row_action(
-                            format!("worktree-{index}"),
-                            folder_name(path),
-                            row_text(compact, 24. + 12.),
-                            active,
-                            cx,
-                            move |app, _, cx| {
-                                app.worktree_selection = Some(picked.clone());
-                                app.stash_selection = None;
-                                app.branch_selection = None;
-                                app.details = Details::default();
-                                cx.notify();
-                            },
-                        ),
-                    )),
-                );
-            }
-            list = list.child(section(
-                plural(repo.stashes.len(), "stash", "stashes"),
-                cx,
-            ));
-            for (index, (reference, title)) in repo.stashes.iter().enumerate() {
-                let stash = reference.clone();
-                let subject = title.clone();
-                let active = self.stash_selection.as_ref() == Some(reference);
-                list = list.child(
-                    list_row(active, cx).child(div().flex_1().min_w_0().child(
-                        self.row_action(
-                            format!("stash-{index}"),
-                            title.clone(),
-                            row_text(compact, 24. + 12.),
-                            active,
-                            cx,
-                            move |app, w, cx| {
-                                let reference = stash.clone();
-                                app.stash_selection = Some(reference.clone());
-                                app.worktree_selection = None;
-                                app.branch_selection = None;
-                                app.inspect(subject.clone(), w, cx, move |root| {
-                                    git::preview(
-                                        root,
-                                        &[
-                                            "stash",
-                                            "show",
-                                            "--include-untracked",
-                                            "--patch",
-                                            &reference,
-                                        ],
-                                    )
-                                });
-                            },
-                        ),
-                    )),
-                );
-            }
+            lines.push(RefLine::Heading(plural(repo.worktrees.len(), "worktree", "worktrees").into()));
+            lines.extend((0..repo.worktrees.len()).map(RefLine::Worktree));
+            lines.push(RefLine::Heading(plural(repo.stashes.len(), "stash", "stashes").into()));
+            lines.extend((0..repo.stashes.len()).map(RefLine::Stash));
         }
+        // Only the lines in view are built, so hundreds of remote branches cost no more than a few.
+        let count = lines.len();
+        let render = cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+            let Some(repo) = app.repo.as_ref() else {
+                return Vec::new();
+            };
+            lines
+                .get(range)
+                .unwrap_or_default()
+                .iter()
+                .map(|line| app.ref_line(repo, line, compact, cx))
+                .collect()
+        });
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                uniform_list("ref-list", count, render)
+                    .track_scroll(&self.ref_scroll)
+                    .size_full(),
+            )
+            .vertical_scrollbar(&self.ref_scroll);
         let sidebar = sidebar(compact, cx)
             .child(
                 self.list_head(
