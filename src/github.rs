@@ -220,12 +220,14 @@ pub fn quoted(text: &str) -> String {
 
 /// What curl reads on its standard input for one request. The token travels here, so it
 /// never appears in a command line that other programs on this computer can read.
-fn curl_config(token: &str, method: &str, path: &str, body: Option<&Value>) -> String {
+fn curl_config(token: Option<&str>, method: &str, path: &str, body: Option<&Value>) -> String {
     let mut config = format!(
-        "url = \"{API}{}\"\nrequest = \"{method}\"\nuser-agent = \"GitDesk\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n",
+        "url = \"{API}{}\"\nrequest = \"{method}\"\nuser-agent = \"GitDesk\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n",
         quoted(path),
-        quoted(token),
     );
+    if let Some(token) = token {
+        config.push_str(&format!("header = \"Authorization: Bearer {}\"\n", quoted(token)));
+    }
     if let Some(body) = body {
         config.push_str(&format!(
             "header = \"Content-Type: application/json\"\ndata = \"{}\"\n",
@@ -237,6 +239,11 @@ fn curl_config(token: &str, method: &str, path: &str, body: Option<&Value>) -> S
 
 /// Sends one request to the GitHub API and returns the JSON it answers with.
 fn request(session: &Session, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    send(Some(&session.token), method, path, body)
+}
+
+/// Sends one request, signed in with `token` when there is one.
+fn send(token: Option<&str>, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
     let mut command = git::process("curl", &std::env::temp_dir());
     command.args([
         "--fail",
@@ -252,7 +259,7 @@ fn request(session: &Session, method: &str, path: &str, body: Option<&Value>) ->
     let text = git::feed(
         command,
         "curl",
-        &curl_config(&session.token, method, path, body),
+        &curl_config(token, method, path, body),
     )
     .map_err(|error| failure(&error))?;
     if text.trim().is_empty() {
@@ -260,6 +267,135 @@ fn request(session: &Session, method: &str, path: &str, body: Option<&Value>) ->
     }
     serde_json::from_str(&text)
         .map_err(|_| "GitHub sent an answer GitDesk could not read.".to_owned())
+}
+
+/// What a ruleset's pattern rule looks at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Subject {
+    Message,
+    AuthorEmail,
+    CommitterEmail,
+}
+
+/// A ruleset's rule on what a commit message or email must look like.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub of: Subject,
+    /// What the ruleset calls the rule, if anything.
+    name: String,
+    operator: String,
+    pattern: String,
+    negate: bool,
+}
+
+impl Pattern {
+    /// Whether `text` breaks the rule. A pattern GitDesk cannot read is not held against it.
+    pub fn broken_by(&self, text: &str) -> bool {
+        let hit = match self.operator.as_str() {
+            "starts_with" => text.starts_with(&self.pattern),
+            "ends_with" => text.ends_with(&self.pattern),
+            "contains" => text.contains(&self.pattern),
+            "regex" => match regex::Regex::new(&self.pattern) {
+                Ok(pattern) => pattern.is_match(text),
+                Err(_) => return false,
+            },
+            _ => return false,
+        };
+        hit == self.negate
+    }
+
+    /// What the rule asks for, as a sentence.
+    pub fn describe(&self) -> String {
+        let of = match self.of {
+            Subject::Message => "The commit message",
+            Subject::AuthorEmail => "Your author email",
+            Subject::CommitterEmail => "Your committer email",
+        };
+        let not = if self.negate { " not" } else { "" };
+        let verb = match self.operator.as_str() {
+            "starts_with" => "start with",
+            "ends_with" => "end with",
+            "contains" => "contain",
+            _ => "match",
+        };
+        let name = if self.name.is_empty() { String::new() } else { format!(" ({})", self.name) };
+        format!("{of} must{not} {verb} “{}”{name}.", self.pattern)
+    }
+}
+
+/// What GitHub asks of commits on a branch, from its protection and the rulesets on it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchRules {
+    /// A push straight to the branch may be refused: it is protected, or a ruleset lets
+    /// changes in only through a pull request, passing checks, or not at all.
+    pub guarded: bool,
+    /// Commits must be signed.
+    pub signed: bool,
+    pub patterns: Vec<Pattern>,
+}
+
+/// The rules on `branch` of `slug`, without the rulesets the signed-in account may bypass.
+pub fn branch_rules(session: &Session, slug: &str, branch: &str) -> Result<BranchRules> {
+    let name = encoded(branch);
+    let list = request(session, "GET", &format!("/repos/{slug}/rules/branches/{name}"), None)?;
+    // A branch GitHub does not have yet has no protection of its own.
+    let on_github = request(session, "GET", &format!("/repos/{slug}/branches/{name}"), None).ok();
+    let ids: std::collections::BTreeSet<i64> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule["ruleset_id"].as_i64())
+        .collect();
+    let bypassed: Vec<i64> = ids
+        .into_iter()
+        .filter(|id| {
+            request(session, "GET", &format!("/repos/{slug}/rulesets/{id}?includes_parents=true"), None)
+                .is_ok_and(|ruleset| ruleset["current_user_can_bypass"] == "always")
+        })
+        .collect();
+    Ok(rules(&list, on_github.as_ref(), &bypassed))
+}
+
+/// The rules in GitHub's `list` for a branch, as GitHub has the branch, leaving out the
+/// rulesets in `bypassed`.
+fn rules(list: &Value, branch: Option<&Value>, bypassed: &[i64]) -> BranchRules {
+    let mut found = BranchRules {
+        guarded: branch.is_some_and(|branch| branch["protected"] == true),
+        ..BranchRules::default()
+    };
+    for rule in list.as_array().into_iter().flatten() {
+        if rule["ruleset_id"].as_i64().is_some_and(|id| bypassed.contains(&id)) {
+            continue;
+        }
+        let parameters = &rule["parameters"];
+        let of = match rule["type"].as_str().unwrap_or_default() {
+            "update" | "pull_request" | "required_status_checks" | "required_deployments" | "merge_queue" => {
+                found.guarded = true;
+                continue;
+            }
+            "creation" => {
+                found.guarded |= branch.is_none();
+                continue;
+            }
+            "required_signatures" => {
+                found.signed = true;
+                continue;
+            }
+            "commit_message_pattern" => Subject::Message,
+            "commit_author_email_pattern" => Subject::AuthorEmail,
+            "committer_email_pattern" => Subject::CommitterEmail,
+            _ => continue,
+        };
+        let text = |key: &str| parameters[key].as_str().unwrap_or_default().to_owned();
+        found.patterns.push(Pattern {
+            of,
+            name: text("name"),
+            operator: text("operator"),
+            pattern: text("pattern"),
+            negate: parameters["negate"] == true,
+        });
+    }
+    found
 }
 
 /// `owner/name` of a github.com remote URL.
@@ -421,6 +557,37 @@ pub fn checks(session: &Session, slug: &str, sha: &str) -> Result<String> {
     Ok(check_lines(&runs, &statuses))
 }
 
+/// GitHub's `.gitignore` template names, and its licenses as key and name. Neither needs a
+/// sign-in, though one raises GitHub's hourly limit.
+pub fn starters(session: Option<&Session>) -> Result<(Vec<String>, Vec<(String, String)>)> {
+    let token = session.map(|session| session.token.as_str());
+    let names = send(token, "GET", "/gitignore/templates", None)?;
+    let licenses = send(token, "GET", "/licenses?per_page=100", None)?;
+    Ok((
+        names.as_array().into_iter().flatten().filter_map(|name| Some(name.as_str()?.to_owned())).collect(),
+        licenses
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|license| Some((license["key"].as_str()?.to_owned(), license["name"].as_str()?.to_owned())))
+            .collect(),
+    ))
+}
+
+/// The text of GitHub's `.gitignore` template `name`.
+pub fn gitignore(session: Option<&Session>, name: &str) -> Result<String> {
+    let token = session.map(|session| session.token.as_str());
+    let template = send(token, "GET", &format!("/gitignore/templates/{}", encoded(name)), None)?;
+    template["source"].as_str().map(str::to_owned).ok_or_else(|| format!("GitHub sent no {name} template."))
+}
+
+/// The text of the license GitHub knows as `key`, with blanks such as `[year]` to fill in.
+pub fn license(session: Option<&Session>, key: &str) -> Result<String> {
+    let token = session.map(|session| session.token.as_str());
+    let license = send(token, "GET", &format!("/licenses/{}", encoded(key)), None)?;
+    license["body"].as_str().map(str::to_owned).ok_or_else(|| format!("GitHub sent no {key} license."))
+}
+
 /// GitHub's emoji names, without colons, in order.
 pub fn emoji(session: &Session) -> Result<Vec<String>> {
     let list = request(session, "GET", "/emojis", None)?;
@@ -565,6 +732,46 @@ pub fn create_repository(session: &Session, name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_branch_is_read_from_its_rules() {
+        use super::{BranchRules, rules};
+        use serde_json::json;
+        let list = json!([
+            {"type": "update", "ruleset_id": 1},
+            {"type": "pull_request", "parameters": {}, "ruleset_id": 2},
+            {"type": "required_signatures", "ruleset_id": 1},
+            {"type": "commit_message_pattern", "ruleset_id": 1, "parameters":
+                {"name": "Conventional", "negate": false, "operator": "regex", "pattern": "^(feat|fix): "}},
+            {"type": "commit_author_email_pattern", "ruleset_id": 1, "parameters":
+                {"negate": false, "operator": "ends_with", "pattern": "@example.com"}},
+            {"type": "deletion", "ruleset_id": 1}
+        ]);
+        let found = rules(&list, Some(&json!({"protected": false})), &[]);
+        assert!(found.guarded && found.signed);
+        let [message, email] = &found.patterns[..] else { panic!("{found:?}") };
+        assert!(message.broken_by("Update docs") && !message.broken_by("fix: typo"));
+        assert_eq!(message.describe(), "The commit message must match “^(feat|fix): ” (Conventional).");
+        assert!(email.broken_by("me@elsewhere.org") && !email.broken_by("me@example.com"));
+        assert_eq!(email.describe(), "Your author email must end with “@example.com”.");
+        // The rules of rulesets the account may bypass are left out.
+        assert_eq!(rules(&list, Some(&json!({"protected": false})), &[1, 2]), BranchRules::default());
+        // Protection counts on its own.
+        assert!(rules(&json!([]), Some(&json!({"protected": true})), &[]).guarded);
+        // Creating a branch only matters while GitHub does not have it.
+        let creation = json!([{"type": "creation", "ruleset_id": 3}]);
+        assert!(rules(&creation, None, &[]).guarded);
+        assert!(!rules(&creation, Some(&json!({"protected": false})), &[]).guarded);
+        // A negated pattern, and one GitDesk cannot read, which is not held against a commit.
+        let others = json!([
+            {"type": "commit_message_pattern", "parameters": {"negate": true, "operator": "contains", "pattern": "WIP"}},
+            {"type": "commit_message_pattern", "parameters": {"negate": false, "operator": "regex", "pattern": "(?<=x)y"}}
+        ]);
+        let [wip, unreadable] = &rules(&others, None, &[]).patterns[..] else { panic!() };
+        assert!(wip.broken_by("WIP: start") && !wip.broken_by("Start"));
+        assert_eq!(wip.describe(), "The commit message must not contain “WIP”.");
+        assert!(!unreadable.broken_by("anything"));
+    }
+
     use super::*;
 
     #[test]
@@ -610,7 +817,7 @@ mod tests {
     #[test]
     fn keeps_the_token_and_the_body_inside_their_quotes() {
         let config = curl_config(
-            "t\"ok\\en",
+            Some("t\"ok\\en"),
             "POST",
             "/user/repos",
             Some(&json!({ "name": "a\"b" })),
@@ -618,7 +825,8 @@ mod tests {
         assert!(config.contains("url = \"https://api.github.com/user/repos\"\n"));
         assert!(config.contains("header = \"Authorization: Bearer t\\\"ok\\\\en\"\n"));
         assert!(config.contains("data = \"{\\\"name\\\":\\\"a\\\\\\\"b\\\"}\"\n"));
-        assert!(!curl_config("t", "GET", "/user", None).contains("data ="));
+        assert!(!curl_config(Some("t"), "GET", "/user", None).contains("data ="));
+        assert!(!curl_config(None, "GET", "/licenses", None).contains("Authorization"));
     }
 
     #[test]

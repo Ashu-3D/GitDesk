@@ -287,6 +287,15 @@ impl Input {
         self.inner = self.inner.prefix(el);
         self
     }
+    /// Replaces the field's right-click menu.
+    pub fn context_menu(
+        mut self,
+        menu: impl Fn(gpui_component::native_menu::NativeMenu, &mut Window, &mut App) -> gpui_component::native_menu::NativeMenu
+            + 'static,
+    ) -> Self {
+        self.inner = self.inner.context_menu(menu);
+        self
+    }
 }
 impl Styled for Input {
     fn style(&mut self) -> &mut StyleRefinement {

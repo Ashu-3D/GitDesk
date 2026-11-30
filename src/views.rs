@@ -3,6 +3,7 @@ use crate::controls::{Button, Input, KeyboardFocus, OneLine, field_fill, readabl
 use std::rc::Rc;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
+    slider::Slider,
     button::ButtonVariants,
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     popover::Popover,
@@ -66,6 +67,20 @@ fn heading(label: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(readable(format!("heading-{label}"), label))
 }
+/// A line about one of GitHub's rules for the branch, edged in the warning colour, or in the
+/// danger colour when it stops the commit.
+fn rule_note(id: impl Into<SharedString>, text: String, stops: bool, cx: &App) -> Div {
+    column()
+        .gap_1()
+        .items_start()
+        .pl_2()
+        .border_l_2()
+        .border_color(if stops { cx.theme().danger } else { cx.theme().warning })
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .child(readable(id, text))
+}
+
 fn caption(label: impl Into<SharedString>, cx: &App) -> Div {
     let value = label.into();
     div()
@@ -549,6 +564,49 @@ pub(super) fn picture(bytes: Vec<u8>) -> Option<std::sync::Arc<Image>> {
     };
     Some(std::sync::Arc::new(Image::from_bytes(format, bytes)))
 }
+/// The width and height of a picture, read from its header alone.
+pub(super) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    ::image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+/// Where two pictures differ, as a picture: black where they agree, brighter the more they
+/// differ. They are laid over each other from the top left corner.
+pub(super) fn difference(before: &[u8], after: &[u8]) -> Option<std::sync::Arc<Image>> {
+    use ::image::{Rgba, RgbaImage};
+    let [before, after] =
+        [before, after].map(|bytes| ::image::load_from_memory(bytes).ok().map(|picture| picture.to_rgba8()));
+    let (before, after) = (before?, after?);
+    // Colour is weighed by how opaque it is, so a transparent pixel reads as no colour.
+    let at = |picture: &RgbaImage, x: u32, y: u32| {
+        let Some(&Rgba([r, g, b, a])) = picture.get_pixel_checked(x, y) else {
+            return [0u16; 3];
+        };
+        [r, g, b].map(|channel| u16::from(channel) * u16::from(a) / 255)
+    };
+    let width = before.width().max(after.width());
+    let height = before.height().max(after.height());
+    let difference = RgbaImage::from_fn(width, height, |x, y| {
+        let (old, new) = (at(&before, x, y), at(&after, x, y));
+        let [r, g, b] = [0, 1, 2].map(|c| old[c].abs_diff(new[c]) as u8);
+        Rgba([r, g, b, 255])
+    });
+    let mut bytes = Vec::new();
+    difference.write_to(&mut std::io::Cursor::new(&mut bytes), ::image::ImageFormat::Png).ok()?;
+    picture(bytes)
+}
+
+/// The ways to show a picture that changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageView {
+    #[default]
+    Sides,
+    /// The new picture wiped over the old.
+    Swipe,
+    /// The new picture faded in over the old.
+    Onion,
+    Difference,
+}
+
 /// Background of a diff line and the colour of its sign.
 fn diff_colors(prefix: char, cx: &App) -> (Hsla, Hsla) {
     let theme = cx.theme();
@@ -574,13 +632,14 @@ impl GitDesk {
     fn menu(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         cx: &mut Context<Self>,
         entries: impl FnOnce() -> Vec<MenuEntry>,
     ) -> Popover {
+        let label: SharedString = label.into();
         let open = self.menu == Some(id) && !self.busy;
         let trigger = Button::new(id)
-            .named(label)
+            .named(label.clone())
             .h(px(34.))
             .disabled(self.busy)
             .child(row().gap_2().child(label).child(icons::glyph(
@@ -591,37 +650,65 @@ impl GitDesk {
                 // The click has just focused this button.
                 app.menu_return = window.focused(cx);
                 // A pointer press has already opened or closed the menu by the time it clicks.
+                // Focus on the button would read as leaving the open menu and close it, so it
+                // goes back to the list before a frame can report the move.
                 if !event.is_keyboard() {
+                    if app.menu == Some(id) {
+                        app.menu_focus.focus(window, cx);
+                    }
                     return;
                 }
                 if app.menu == Some(id) {
                     app.close_menu(window, cx);
                 } else {
+                    app.close_menu(window, cx);
                     app.menu = Some(id);
                     app.menu_focus.focus(window, cx);
                     cx.notify();
                 }
             }));
         let scope = self.menu_focus.clone();
+        let entries = if open { entries() } else { Vec::new() };
+        // Where each entry that takes focus sits in the list, so that a long list scrolls to
+        // the one the arrow keys reach.
+        let stops: Vec<usize> = entries.iter().enumerate().filter(|(_, entry)| entry.is_some()).map(|(ix, _)| ix).collect();
+        let scroll = self.menu_scroll.clone();
         let mut list = column()
             .id("menu-list")
-            .track_focus(&scope)
-            .on_key_down(move |event, window, cx| {
+            .track_focus(&self.menu_focus)
+            .track_scroll(&self.menu_scroll)
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                 let back = match event.keystroke.key.as_str() {
                     "down" => false,
                     "up" => true,
                     _ => return,
                 };
                 step_focus(&scope, back, window, cx);
+                // Focus wraps round the list, and so does this.
+                let count = stops.len();
+                if count > 0 {
+                    let at = match (app.menu_at, back) {
+                        (None, false) => 0,
+                        (None, true) => count - 1,
+                        (Some(at), false) => (at + 1) % count,
+                        (Some(at), true) => (at + count - 1) % count,
+                    };
+                    app.menu_at = Some(at);
+                    scroll.scroll_to_item(stops[at]);
+                    // The scroll is applied when the list is next drawn.
+                    cx.notify();
+                }
                 cx.stop_propagation();
-            })
+            }))
             .min_w(px(220.))
             .p_1()
             .bg(cx.theme().background)
             .border_1()
             .border_color(cx.theme().input)
             .rounded(px(3.));
-        for (ix, entry) in (if open { entries() } else { Vec::new() }).into_iter().enumerate() {
+        for (ix, entry) in entries.into_iter().enumerate() {
             let Some((label, run)) = entry else {
                 list = list.child(div().h(gpui::px(1.)).my_1().bg(cx.theme().border));
                 continue;
@@ -648,6 +735,7 @@ impl GitDesk {
                     if !*open {
                         app.close_menu(window, cx);
                     } else if !app.busy {
+                        app.close_menu(window, cx);
                         app.menu = Some(id);
                         cx.notify();
                     }
@@ -954,10 +1042,14 @@ impl GitDesk {
                     icons::Glyph::Pull,
                     format!("Pull {}", plural(repo.behind as usize, "commit", "commits")),
                 )
-            } else if repo.ahead > 0 {
+            } else if repo.ahead > 0 || !repo.unpushed_tags.is_empty() {
                 (
                     icons::Glyph::Push,
-                    format!("Push {}", plural(repo.ahead as usize, "commit", "commits")),
+                    if repo.ahead > 0 {
+                        format!("Push {}", plural(repo.ahead as usize, "commit", "commits"))
+                    } else {
+                        format!("Push {}", plural(repo.unpushed_tags.len(), "tag", "tags"))
+                    },
                 )
             } else {
                 (icons::Glyph::Fetch, "Fetch remote".to_owned())
@@ -1304,39 +1396,68 @@ impl GitDesk {
 
         // What a new repository starts with, under its name and folder.
         let starter = matches!(form, Form::NewRepository).then(|| {
-            let readme = self.starter.readme;
+            let toggle = |id: &'static str, label: &'static str, on: bool, flip: fn(&mut git::Starter)| {
+                Button::new(id)
+                    .named(label)
+                    .checked(on)
+                    .h(px(34.))
+                    .disabled(self.busy)
+                    .child(row().gap_2().child(checkbox(on, false, cx)).child(label))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        flip(&mut app.starter);
+                        cx.notify();
+                    }))
+            };
+            let readme = toggle("starter-readme", "Add a README", self.starter.readme, |starter| {
+                starter.readme = !starter.readme
+            });
+            let commit = toggle("starter-commit", "Make the first commit", self.starter.commit, |starter| {
+                starter.commit = !starter.commit
+            });
+            // GitHub's lists, or why they are not there yet.
+            let (ignores, licenses, missing) = match &self.templates {
+                Some(Ok((ignores, licenses))) => (&ignores[..], &licenses[..], None),
+                Some(Err(_)) => (&[][..], &[][..], Some("unavailable")),
+                None => (&[][..], &[][..], Some("loading…")),
+            };
+            let shown = |chosen: Option<&String>| {
+                chosen.map_or_else(|| missing.unwrap_or("none").to_owned(), Clone::clone)
+            };
+            let ignore_label = format!(".gitignore: {}", shown(self.starter.ignore.as_ref()));
+            let license_label = format!("License: {}", shown(self.starter.license.as_ref().map(|(_, name)| name)));
             row()
+                .flex_wrap()
                 .gap_2()
-                .child(
-                    Button::new("starter-readme")
-                        .named("Add a README")
-                        .checked(readme)
-                        .h(px(34.))
-                        .disabled(self.busy)
-                        .child(row().gap_2().child(checkbox(readme, false, cx)).child("Add a README"))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.starter.readme = !app.starter.readme;
-                            cx.notify();
-                        })),
-                )
-                .child(self.menu("starter-ignore", git::IGNORES[self.starter.ignore].1, cx, || {
-                    let choose = |(ix, (name, _, _)): (usize, &(&'static str, &str, &str))| {
-                        entry(*name, move |app, _, cx| {
-                            app.starter.ignore = ix;
+                .child(readme)
+                .child(self.menu("starter-ignore", ignore_label, cx, || {
+                    let none = entry("None", |app, _, cx| {
+                        app.starter.ignore = None;
+                        cx.notify();
+                    });
+                    let names = ignores.iter().map(|name| {
+                        let chosen = name.clone();
+                        entry(name.clone(), move |app, _, cx| {
+                            app.starter.ignore = Some(chosen.clone());
                             cx.notify();
                         })
-                    };
-                    git::IGNORES.iter().enumerate().map(choose).collect()
+                    });
+                    [none].into_iter().chain(names).collect()
                 }))
-                .child(self.menu("starter-license", git::LICENSES[self.starter.license].1, cx, || {
-                    let choose = |(ix, (name, _, _)): (usize, &(&'static str, &str, &str))| {
-                        entry(*name, move |app, _, cx| {
-                            app.starter.license = ix;
+                .child(self.menu("starter-license", license_label, cx, || {
+                    let none = entry("None", |app, _, cx| {
+                        app.starter.license = None;
+                        cx.notify();
+                    });
+                    let names = licenses.iter().map(|license| {
+                        let chosen = license.clone();
+                        entry(license.1.clone(), move |app, _, cx| {
+                            app.starter.license = Some(chosen.clone());
                             cx.notify();
                         })
-                    };
-                    git::LICENSES.iter().enumerate().map(choose).collect()
+                    });
+                    [none].into_iter().chain(names).collect()
                 }))
+                .child(commit)
         });
         let (label, second) = form.fields();
         let mut form_row = row().items_end().gap_2().child(
@@ -2012,15 +2133,23 @@ impl GitDesk {
                             ),
                     )
                     .child(
-                        Input::new(&self.message, "Commit summary")
-                            .h(px(36.))
-                            .disabled(self.busy),
+                        div()
+                            .relative()
+                            .child(
+                                Input::new(&self.message, "Commit summary")
+                                    .h(px(36.))
+                                    .disabled(self.busy)
+                                    .context_menu(self.spelling_menu(false, cx)),
+                            )
+                            .child(self.underlines(false, cx)),
                     )
                     .when(expanded || !short, |panel| {
                         // A multi-line field takes Tab as an indent, which left no way out
                         // of this one by keyboard. A commit message has no use for the indent.
+                        let menu = self.spelling_menu(true, cx);
                         panel.child(
                             div()
+                                .relative()
                                 .capture_action(|_: &IndentInline, window, cx| {
                                     window.focus_next(cx);
                                     cx.stop_propagation();
@@ -2034,13 +2163,15 @@ impl GitDesk {
                                         Textarea::new(&self.description)
                                             .bg(field_fill(self.busy, cx))
                                             .h(px(if expanded { 76. } else { 54. }))
-                                            .disabled(self.busy),
+                                            .disabled(self.busy)
+                                            .context_menu(menu),
                                         self.description.clone(),
                                         "Description".into(),
                                         self.busy,
                                         cx,
                                     ),
-                                ),
+                                )
+                                .child(self.underlines(true, cx)),
                         )
                     })
                     .children(self.compose_help(cx))
@@ -2079,6 +2210,36 @@ impl GitDesk {
                 .child(caption(format!("{operation} in progress"), cx))
                 .child(self.operation_actions(operation, repo, cx));
         } else {
+            let breaks = self.rule_breaks(cx);
+            if let Some(check) = &self.rules {
+                if check.found.guarded {
+                    commit = commit.child(
+                        rule_note(
+                            "rule-guarded",
+                            format!(
+                                "{} is protected on GitHub, so a push straight to it may be refused. Commit to a new branch and open a pull request instead.",
+                                repo.branch
+                            ),
+                            false,
+                            cx,
+                        )
+                        .child(self.action("rule-branch", "New branch", false, false, cx, |app, w, cx| {
+                            app.open_form(Form::NewBranch(None), w, cx)
+                        })),
+                    );
+                }
+                if check.found.signed && !check.signs {
+                    commit = commit.child(rule_note(
+                        "rule-signed",
+                        format!("Commits to {} must be signed, and Git is not set to sign them.", repo.branch),
+                        false,
+                        cx,
+                    ));
+                }
+            }
+            for (ix, broken) in breaks.iter().enumerate() {
+                commit = commit.child(rule_note(format!("rule-break-{ix}"), broken.clone(), true, cx));
+            }
             commit = commit
                 .child(
                     self.action(
@@ -2093,7 +2254,9 @@ impl GitDesk {
                             )
                         },
                         true,
-                        staged_count == 0 || self.message.read(cx).value().trim().is_empty(),
+                        staged_count == 0
+                            || self.message.read(cx).value().trim().is_empty()
+                            || !breaks.is_empty(),
                         cx,
                         |app, w, cx| app.commit(false, w, cx),
                     )
@@ -2919,6 +3082,97 @@ impl GitDesk {
             .child(view("Split", true, cx))
     }
 
+    /// The choice of how a changed picture is shown.
+    fn image_toggle(&self, cx: &mut Context<Self>) -> Div {
+        let view = |label: &'static str, view: ImageView, cx: &mut Context<Self>| {
+            let on = self.image_view == view;
+            self.action(format!("image-{label}"), label, false, false, cx, move |app, _, cx| {
+                app.show_image_view(view, cx)
+            })
+            .map(|b| list_style(b, on, cx))
+            .selection(on)
+            .rounded(px(0.))
+            .h(px(32.))
+        };
+        row().child(
+            segmented(cx)
+                .child(view("Side by side", ImageView::Sides, cx))
+                .child(view("Swipe", ImageView::Swipe, cx))
+                .child(view("Onion skin", ImageView::Onion, cx))
+                .child(view("Difference", ImageView::Difference, cx)),
+        )
+    }
+
+    /// Both versions of a changed picture in one frame: wiped, faded or compared.
+    fn image_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let [Some(before), Some(after)] = self.details.images.clone() else {
+            return div();
+        };
+        // The frame fits the larger picture, at most 640 by 420, and both are drawn to fit it.
+        let (width, height) =
+            self.details.sizes.iter().flatten().fold((1, 1), |(w, h), (x, y)| (w.max(*x), h.max(*y)));
+        let scale = (420. / height as f32).min(640. / width as f32).min(1.);
+        let (width, height) = (width as f32 * scale, height as f32 * scale);
+        let frame = div()
+            .relative()
+            .w(px(width))
+            .max_w_full()
+            .h(px(height))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted);
+        let drawn = |picture: std::sync::Arc<Image>| {
+            img(picture).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain)
+        };
+        let share = match self.image_slider.read(cx).value().end() / 100. {
+            share if share.is_finite() => share.clamp(0., 1.),
+            _ => 0.5,
+        };
+        let slider = |label: &'static str, cx: &mut Context<Self>| {
+            column()
+                .gap_1()
+                .w(px(width))
+                .max_w_full()
+                .child(Slider::new(&self.image_slider).horizontal().accessibility_label(label))
+                .child(row().justify_between().child(caption("Before", cx)).child(caption("After", cx)))
+        };
+        match self.image_view {
+            ImageView::Swipe => {
+                // The new picture is drawn at the frame's size inside a share of it.
+                let wiped = (share > 0.).then(|| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative(share))
+                        .overflow_hidden()
+                        .border_r_2()
+                        .border_color(cx.theme().foreground)
+                        .child(drawn(after).w(relative(1. / share)))
+                });
+                column()
+                    .gap_2()
+                    .child(frame.child(drawn(before)).children(wiped))
+                    .child(slider("How much of the new picture is shown", cx))
+            }
+            ImageView::Onion => column()
+                .gap_2()
+                .child(frame.child(drawn(before)).child(drawn(after).opacity(share)))
+                .child(slider("How strongly the new picture is shown", cx)),
+            _ => {
+                let shown = match &self.details.difference {
+                    Some(difference) => frame.child(drawn(difference.clone())),
+                    None => frame.child(div().p_3().child(caption("Comparing the pictures…", cx))),
+                };
+                column()
+                    .gap_2()
+                    .child(caption("Black where the pictures agree; the brighter, the more they differ.", cx))
+                    .child(shown)
+            }
+        }
+    }
+
     fn patch_view(
         &self,
         key: &'static str,
@@ -2937,6 +3191,7 @@ impl GitDesk {
             let [before, after] = &self.details.images;
             if before.is_some() || after.is_some() {
                 let both = before.is_some() && after.is_some();
+                let toggle = both.then(|| self.image_toggle(cx));
                 let side = |label: &str, picture: &Option<std::sync::Arc<Image>>| {
                     let picture = picture.clone()?;
                     let size = plural(picture.bytes.len(), "byte", "bytes");
@@ -2965,15 +3220,18 @@ impl GitDesk {
                             ),
                     )
                 };
-                return pane.overflow_y_scroll().child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap_4()
-                        .children(side(if both { "Before" } else { "Deleted" }, before))
-                        .children(side(if both { "After" } else { "Added" }, after)),
-                );
+                if !both || self.image_view == ImageView::Sides {
+                    return pane.overflow_y_scroll().gap_3().children(toggle).child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_4()
+                            .children(side(if both { "Before" } else { "Deleted" }, before))
+                            .children(side(if both { "After" } else { "Added" }, after)),
+                    );
+                }
+                return pane.overflow_y_scroll().gap_3().children(toggle).child(self.image_overlay(cx));
             }
             return pane
                 .gap_1()
@@ -3114,7 +3372,7 @@ impl GitDesk {
                             false,
                             false,
                             cx,
-                            move |app, w, cx| app.discard_hunk(&discarded, h, w, cx),
+                            move |app, w, cx| app.discard_selection(&discarded, h, None, w, cx),
                         )
                         .ghost()
                         .small()
@@ -3134,13 +3392,16 @@ impl GitDesk {
                     )
                 });
         }
-        let cell = |i: usize, other: Option<usize>, gutters: &[Option<u32>]| {
+        // `side` is the old file or the new one; unless given, a removed line is the old file's.
+        let cell = |i: usize, other: Option<usize>, gutters: &[Option<u32>], side: Option<usize>| {
             let line = line_text(i);
+            let side = side.unwrap_or(usize::from(!line.starts_with('-')));
             let content = diff_row_pair(
                 line.to_owned(),
                 gutters,
                 other.filter(|other| *other != i).map(line_text),
                 index.lines[i].language,
+                index.lines[i].open[side],
                 cx,
             );
             if !can_stage {
@@ -3154,7 +3415,9 @@ impl GitDesk {
             }
             let offset = i - hunk.start - 1;
             let source = source.clone();
-            row()
+            let discarded = source.clone();
+            let view = cx.weak_entity();
+            let line_row = row()
                 .gap_0()
                 .bg(diff_colors(line.chars().next().unwrap(), cx).0)
                 .child(
@@ -3187,17 +3450,33 @@ impl GitDesk {
                             app.stage_selection(&source, h, Some(offset), w, cx)
                         })),
                 )
-                .child(div().flex_1().min_w_0().child(content))
+                .child(div().flex_1().min_w_0().child(content));
+            // A right-click undoes just this line in the file, as GitHub Desktop's does.
+            div().child(
+                div()
+                    .id(SharedString::from(format!("line-menu-{h}-{offset}")))
+                    .child(line_row)
+                    .context_menu(move |menu, _, _| {
+                        let discarded = discarded.clone();
+                        popup(
+                            menu,
+                            &view,
+                            vec![entry("Discard this line", move |app, w, cx| {
+                                app.discard_selection(&discarded, h, Some(offset), w, cx)
+                            })],
+                        )
+                    }),
+            )
         };
         if !split {
             if let Some((file, staged)) = &self.current_file {
                 match if *staged { file.index } else { file.work_tree } {
-                    'D' => return cell(first, None, &[line.old]),
-                    'A' | '?' => return cell(first, None, &[line.new]),
+                    'D' => return cell(first, None, &[line.old], None),
+                    'A' | '?' => return cell(first, None, &[line.new], None),
                     _ => {}
                 }
             }
-            return cell(first, None, &[line.old, line.new]);
+            return cell(first, None, &[line.old, line.new], None);
         }
         let mut r = div().flex();
         for (side, (source, other)) in [(left, right), (right, left)].into_iter().enumerate() {
@@ -3213,6 +3492,7 @@ impl GitDesk {
                     } else {
                         index.lines[i].new
                     }],
+                    Some(side),
                 ));
             }
             r = r.child(half);
@@ -3226,6 +3506,7 @@ impl GitDesk {
         source: &std::rc::Rc<str>,
         h: usize,
         offset: Option<usize>,
+        discard: bool,
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let (file, false) = self.current_file.as_ref()? else {
@@ -3241,7 +3522,7 @@ impl GitDesk {
         let patch = self
             .details
             .patch
-            .stage_patch(&self.details.text, h, offset);
+            .stage_patch(&self.details.text, h, offset, discard);
         if patch.is_none() {
             self.report(
                 "This selection needs more patch context. Use the whole file instead.",
@@ -3260,44 +3541,66 @@ impl GitDesk {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(patch) = self.selection_patch(source, h, offset, cx) {
+        if let Some(patch) = self.selection_patch(source, h, offset, false, cx) {
             self.mutate("Staging changes…", w, cx, move |root| {
                 git::stage_patch(root, &patch)
             });
         }
     }
 
-    fn discard_hunk(
+    /// Asks, then undoes a hunk or one line of it in the file on disk.
+    fn discard_selection(
         &mut self,
         source: &std::rc::Rc<str>,
         h: usize,
+        offset: Option<usize>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(patch) = self.selection_patch(source, h, None, cx) {
-            self.ask(
-                "Discard this hunk?",
-                "These unstaged lines will be permanently removed from the file.",
-                "Discard",
-                w,
-                cx,
-                move |app, w, cx| {
-                    app.mutate("Discarding hunk…", w, cx, move |root| {
-                        git::discard_patch(root, &patch)
-                    })
-                },
-            );
+        if let Some(patch) = self.selection_patch(source, h, offset, true, cx) {
+            let (question, detail) = match offset {
+                None => ("Discard this hunk?", "These unstaged lines will be permanently removed from the file."),
+                Some(_) => ("Discard this line?", "This unstaged change will be permanently undone in the file."),
+            };
+            self.ask(question, detail, "Discard", w, cx, move |app, w, cx| {
+                app.mutate("Discarding…", w, cx, move |root| git::discard_patch(root, &patch))
+            });
         }
     }
 
-    /// Opens GitHub's form for a pull request from the current branch.
-    pub(super) fn create_pull_request(&mut self, cx: &mut Context<Self>) {
-        let branch = self.repo.as_ref().map(|repo| repo.branch.clone());
+    /// Shows on Branches what a pull request from the current branch would bring into the
+    /// default branch, with a button that opens GitHub's form for it.
+    pub(super) fn create_pull_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let (root, branch) = (repo.root.clone(), repo.branch.clone());
+        self.navigate(Page::Branches, window, cx);
+        self.job(
+            "Loading pull request preview…",
+            window,
+            cx,
+            move || git::pull_request_preview(&root),
+            move |app, (base, commits, preview), _, cx| {
+                app.branch_selection = None;
+                app.stash_selection = None;
+                app.worktree_selection = None;
+                app.details = Details::new(format!("Pull request from {branch}"), preview);
+                app.details.pull_request = Some((base, commits));
+                app.report("Ready", false, cx);
+            },
+        );
+    }
+
+    /// Opens GitHub's form for a pull request from the current branch into `base`.
+    fn open_pull_request_form(&mut self, base: &str, cx: &mut Context<Self>) {
+        let branch = self.repo.as_ref().map(|repo| repo.branch.clone()).unwrap_or_default();
+        let base = base.strip_prefix("origin/").unwrap_or(base);
         self.view_on_github(
-            &format!(
-                "/compare/{}?expand=1",
-                github::encoded(&branch.unwrap_or_default())
-            ),
+            &format!("/compare/{}...{}?expand=1", github::encoded(base), github::encoded(&branch)),
             cx,
         );
     }
@@ -3780,14 +4083,17 @@ impl GitDesk {
                 for (name, _) in repo.tags.iter().filter(|(_, commit)| commit == sha) {
                     let name = name.clone();
                     menu.push(entry(format!("Delete tag {name}"), move |app, w, cx| {
-                        let args = words(&["tag", "--delete", "--", &name]);
+                        let deleted = name.clone();
                         app.ask(
                             &format!("Delete the tag {name}?"),
                             "The tag is removed from this repository. A copy that was pushed stays on the remote.",
                             "Delete tag",
                             w,
                             cx,
-                            move |app, w, cx| app.command(args, "Deleting tag…", w, cx),
+                            move |app, w, cx| {
+                                let name = deleted.clone();
+                                app.mutate("Deleting tag…", w, cx, move |root| git::delete_tag(root, &name))
+                            },
                         )
                     }));
                 }
@@ -4019,7 +4325,13 @@ impl GitDesk {
             .filter(|path| repo.worktrees.contains(path));
         let mut list = scroller("ref-list");
         let mut matched = false;
-        for (remote, names) in [(false, &repo.local), (true, &repo.remote)] {
+        // Recent branches lead while nothing is being searched for.
+        let recent: &[String] = if query.is_empty() { &repo.recent } else { &[] };
+        for (group, remote, names) in [
+            ("Recent branches", false, recent),
+            ("Local branches", false, repo.local.as_slice()),
+            ("Remote branches", true, repo.remote.as_slice()),
+        ] {
             let mut names = names
                 .iter()
                 .enumerate()
@@ -4029,14 +4341,7 @@ impl GitDesk {
                 continue;
             }
             matched = true;
-            list = list.child(section(
-                if remote {
-                    "Remote branches"
-                } else {
-                    "Local branches"
-                },
-                cx,
-            ));
+            list = list.child(section(group, cx));
             for (index, name) in names {
                 let branch = name.clone();
                 let active = self.branch_selection.as_ref().map_or(
@@ -4050,7 +4355,7 @@ impl GitDesk {
                 const TAG: f32 = 52.;
                 let current = !remote && name == &repo.branch;
                 let button = self.row_action(
-                    format!("branch-{remote}-{index}"),
+                    format!("branch-{group}-{index}"),
                     name.clone(),
                     row_text(compact, 24. + 12. + if current { TAG + 8. } else { 0. }),
                     active,
@@ -4395,6 +4700,16 @@ impl GitDesk {
                         .child(merge("squash", "Squash and merge", true, cx)),
                 );
             }
+            if current {
+                lead = lead.child(self.action(
+                    "preview-pull-request",
+                    "Preview pull request",
+                    false,
+                    repo.origin.is_none(),
+                    cx,
+                    |app, w, cx| app.create_pull_request(w, cx),
+                ));
+            }
             let viewed = name.clone();
             lead = lead.child(self.action(
                 "branch-github",
@@ -4510,22 +4825,32 @@ impl GitDesk {
                 .children(manage.map(|buttons| action_group("Manage", buttons, cx)));
         }
         if self.stash_selection.is_some() || !self.details.title.is_empty() {
+            let pull_request = self.details.pull_request.clone().filter(|_| self.stash_selection.is_none());
+            let heading = match &pull_request {
+                _ if self.stash_selection.is_some() => "Stashed changes".to_owned(),
+                Some((base, commits)) => format!(
+                    "Pull request into {base} · {}",
+                    plural(*commits, "commit", "commits")
+                ),
+                None => "Commit comparison".to_owned(),
+            };
+            let open = pull_request.map(|(base, _)| {
+                self.action("open-pull-request", "Create pull request", true, false, cx, move |app, _, cx| {
+                    app.open_pull_request_form(&base, cx)
+                })
+                .h(px(30.))
+            });
             detail = detail
                 .child(
                     row()
                         .flex_shrink_0()
+                        .justify_between()
                         .h(px(38.))
                         .px_5()
                         .bg(cx.theme().muted)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(readable(
-                            "branch-patch-heading",
-                            if self.stash_selection.is_some() {
-                                "Stashed changes"
-                            } else {
-                                "Commit comparison"
-                            },
-                        )),
+                        .child(readable("branch-patch-heading", heading))
+                        .children(open),
                 )
                 .child(self.patch_view("branch-patch", false, false, cx));
         } else if worktree.is_none()
@@ -4608,7 +4933,7 @@ impl GitDesk {
             !listing,
             false,
             cx,
-            |app, _, cx| app.create_pull_request(cx),
+            |app, w, cx| app.create_pull_request(w, cx),
         );
         let issue = self
             .action(
@@ -5057,7 +5382,7 @@ impl GitDesk {
         });
         let mut unknown = Vec::new();
         for (index, (description, word)) in current.take(4).enumerate() {
-            let Some(fix) = &word.suggestion else {
+            let Some(fix) = word.suggestions.first() else {
                 unknown.push(word.word.clone());
                 continue;
             };
@@ -5082,6 +5407,118 @@ impl GitDesk {
         )
     }
 
+    /// The misspelled words of the summary, or of the description, still where they were found.
+    fn misspellings(&self, description: bool, cx: &App) -> Vec<compose::Misspelling> {
+        let text = if description {
+            self.description.read(cx).value()
+        } else {
+            self.message.read(cx).value()
+        };
+        self.spelling
+            .iter()
+            .filter(|(field, word)| *field == description && text.get(word.range.clone()) == Some(word.word.as_str()))
+            .map(|(_, word)| word.clone())
+            .collect()
+    }
+
+    /// Wavy lines under the misspelled words of the summary or the description, drawn over
+    /// the field once it has laid out its text.
+    fn underlines(&self, description: bool, cx: &App) -> impl IntoElement {
+        let words: Vec<_> = self.misspellings(description, cx).into_iter().map(|word| word.range).collect();
+        let color = cx.theme().danger;
+        let (summary, body) = (self.message.clone(), self.description.clone());
+        // Where a range of the field's text is drawn, and the part of the field that shows text.
+        macro_rules! locate {
+            ($field:expr, $range:expr, $window:expr, $cx:expr) => {
+                $field.update($cx, |input, cx| {
+                    let utf16 = {
+                        let text = input.value();
+                        let count = |at: usize| text.get(..at).map(|before| before.encode_utf16().count());
+                        count($range.start)?..count($range.end)?
+                    };
+                    let shown = input.text_bounds()?;
+                    Some((input.bounds_for_range(utf16, shown, $window, cx)?, input.input_bounds()))
+                })
+            };
+        }
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                for range in &words {
+                    let found = if description {
+                        locate!(body, range, window, cx)
+                    } else {
+                        locate!(summary, range, window, cx)
+                    };
+                    let Some((word, shown)) = found else {
+                        continue;
+                    };
+                    let style = UnderlineStyle { thickness: gpui::px(1.), color: Some(color), wavy: true };
+                    // A word scrolled out of the field is not marked.
+                    window.with_content_mask(Some(ContentMask { bounds: shown }), |window| {
+                        window.paint_underline(
+                            gpui::point(word.left(), word.bottom() - gpui::px(3.)),
+                            word.size.width,
+                            &style,
+                        )
+                    });
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn fix_spelling(&mut self, fix: &FixSpelling, window: &mut Window, cx: &mut Context<Self>) {
+        let range = fix.start..fix.start + fix.word.len();
+        self.put(fix.description, range, &fix.word, &fix.fix, window, cx)
+    }
+
+    /// The right-click menu of the summary or the description: the fixes for a misspelled
+    /// word clicked on, then the field's usual items, which a menu of GitDesk's own replaces.
+    fn spelling_menu(
+        &self,
+        description: bool,
+        cx: &App,
+    ) -> impl Fn(gpui_component::native_menu::NativeMenu, &mut Window, &mut App) -> gpui_component::native_menu::NativeMenu + 'static
+    {
+        let words = self.misspellings(description, cx);
+        let (summary, body) = (self.message.clone(), self.description.clone());
+        move |mut menu, _, cx| {
+            let (clicked, selected) = if description {
+                let input = body.read(cx);
+                (input.context_menu_offset(), !input.selected_range().is_empty())
+            } else {
+                let input = summary.read(cx);
+                (input.context_menu_offset(), !input.selected_range().is_empty())
+            };
+            let word = clicked.and_then(|at| words.iter().find(|word| word.range.start <= at && at <= word.range.end));
+            if let Some(word) = word {
+                for fix in &word.suggestions {
+                    let fix = FixSpelling {
+                        description,
+                        start: word.range.start,
+                        word: word.word.clone(),
+                        fix: fix.clone(),
+                    };
+                    menu = menu.menu(fix.fix.clone(), Box::new(fix));
+                }
+                if word.suggestions.is_empty() {
+                    menu = menu.menu_with_disabled("No suggestions", true, Box::new(NoAction));
+                }
+                menu = menu.separator();
+            }
+            use gpui_component::input as field;
+            menu.menu_with_disabled("Cut", !selected, Box::new(field::Cut))
+                .menu_with_disabled("Copy", !selected, Box::new(field::Copy))
+                .menu("Paste", Box::new(field::Paste))
+                .separator()
+                .menu("Select All", Box::new(field::SelectAll))
+        }
+    }
+
     pub(super) fn inspect_pr_checks(
         &mut self,
         pr: &github::PullRequest,
@@ -5095,6 +5532,91 @@ impl GitDesk {
         self.inspect("Checks".into(), window, cx, move |_| {
             github::checks(&session, &slug, &sha)
         });
+    }
+
+    /// Asks GitHub for the rules on the open branch, once for each repository and branch.
+    /// shortcut: a lookup that fails is not tried again until the branch or repository
+    /// changes; retry on the next fetch if that proves too sticky.
+    fn want_rules(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let wanted = self.repo.as_ref().filter(|repo| !repo.branch.is_empty()).and_then(|repo| {
+            Some((self.session()?, self.github_slug()?, repo.branch.clone(), repo.root.clone()))
+        });
+        let Some((session, slug, branch, root)) = wanted else {
+            self.rules_for = None;
+            self.rules = None;
+            self.rules_task = None;
+            return;
+        };
+        let key = (slug, branch);
+        if self.rules_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.rules_for = Some(key.clone());
+        self.rules = None;
+        let (slug, branch) = key.clone();
+        let work = cx.background_executor().spawn(async move {
+            let found = github::branch_rules(&session, &slug, &branch)?;
+            let config = |args: &[&str]| git::git(&root, args).map(|value| value.trim().to_owned()).unwrap_or_default();
+            Ok::<_, String>(BranchCheck {
+                found,
+                email: config(&["config", "--get", "user.email"]),
+                signs: config(&["config", "--type=bool", "--get", "commit.gpgsign"]) == "true",
+            })
+        });
+        self.rules_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let check = work.await;
+            let _ = view.update(cx, |app, cx| {
+                if app.rules_for.as_ref() == Some(&key) {
+                    app.rules = check.ok();
+                    app.rules_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The commit message as `commit` writes it: the summary, then the description and any
+    /// co-author. Nothing until there is a summary.
+    fn commit_message(&self, cx: &App) -> String {
+        let mut message = self.message.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            return message;
+        }
+        let mut body = self.description.read(cx).value().trim().to_owned();
+        let coauthor = self.coauthor.read(cx).value();
+        if !coauthor.trim().is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&format!("Co-authored-by: {}", coauthor.trim()));
+        }
+        if !body.is_empty() {
+            message.push_str("\n\n");
+            message.push_str(&body);
+        }
+        message
+    }
+
+    /// The rulesets' patterns that the commit as it stands breaks, on its message or on the
+    /// email Git commits with.
+    pub(super) fn rule_breaks(&self, cx: &App) -> Vec<String> {
+        let Some(check) = &self.rules else {
+            return Vec::new();
+        };
+        let message = self.commit_message(cx);
+        check
+            .found
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                let text = match pattern.of {
+                    github::Subject::Message => &message,
+                    _ => &check.email,
+                };
+                !text.is_empty() && pattern.broken_by(text)
+            })
+            .map(github::Pattern::describe)
+            .collect()
     }
 
     pub(super) fn load_pulls(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -5797,6 +6319,7 @@ impl GitDesk {
 
 impl Render for GitDesk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.want_rules(window, cx);
         if self.page == Page::Changes
             && let Some(repo) = self.repo.as_mut()
             && repo.files.filter(self.filter.read(cx).value().as_ref())
@@ -5915,6 +6438,7 @@ impl Render for GitDesk {
         let mut layout = div()
             .id("window")
             .track_focus(&self.window_focus)
+            .on_action(cx.listener(Self::fix_spelling))
             .on_drop(cx.listener(|app, dropped: &ExternalPaths, window, cx| {
                 app.open_dropped(dropped.paths(), window, cx)
             }))
@@ -6182,6 +6706,8 @@ struct PatchLine {
     hunk: Option<usize>,
     /// What the line is written in, when it is a line of a file GitDesk can colour.
     language: Option<&'static syntax::Language>,
+    /// What the old and the new file have open as the line starts: a comment or a string.
+    open: [syntax::Open; 2],
     old: Option<u32>,
     new: Option<u32>,
 }
@@ -6197,6 +6723,8 @@ impl PatchIndex {
         let mut current = None;
         let mut language = None;
         let mut files = 0;
+        // What the old and the new file have open at the start of the next line.
+        let mut sides = [syntax::Open::Code; 2];
         for (i, line) in preview.text.split_inclusive('\n').enumerate() {
             if i == git::PREVIEW_LINES {
                 index.truncated = true;
@@ -6213,7 +6741,8 @@ impl PatchIndex {
             if line.starts_with("@@ ") && files > 0 {
                 current = Some(index.hunks.len());
                 index.hunks.push(i..i + 1);
-                (old, new) = hunk_numbers(line);
+                (old, new) = git::hunk_numbers(line);
+                sides = preview.starts.get(index.hunks.len() - 1).copied().unwrap_or_default();
             }
             let a = (current.is_some() && line.starts_with([' ', '-'])).then_some(old);
             let b = (current.is_some() && line.starts_with([' ', '+'])).then_some(new);
@@ -6222,10 +6751,20 @@ impl PatchIndex {
             if let Some(h) = current {
                 index.hunks[h].end = i + 1;
             }
+            let open = sides;
+            if let Some(language) = current.and(language).filter(|language| language.spans_lines()) {
+                let code = line.get(1..).unwrap_or_default().trim_end_matches(['\r', '\n']);
+                for (side, on) in [a.is_some(), b.is_some()].into_iter().enumerate() {
+                    if on {
+                        syntax::tokens(code, language, &mut sides[side]);
+                    }
+                }
+            }
             index.lines.push(PatchLine {
                 bytes: offset..offset + line.len(),
                 hunk: current,
                 language: current.and(language),
+                open,
                 old: a,
                 new: b,
             });
@@ -6283,7 +6822,7 @@ impl PatchIndex {
         index
     }
 
-    fn stage_patch(&self, text: &str, h: usize, offset: Option<usize>) -> Option<String> {
+    fn stage_patch(&self, text: &str, h: usize, offset: Option<usize>, discard: bool) -> Option<String> {
         let range = self.hunks.get(h)?;
         if !self.single_file || (self.truncated && h + 1 == self.hunks.len()) {
             return None;
@@ -6291,21 +6830,10 @@ impl PatchIndex {
         let header = &text[..self.lines[self.hunks[0].start].bytes.start];
         let hunk = &text[self.lines[range.start].bytes.start..self.lines[range.end - 1].bytes.end];
         match offset {
-            Some(i) => git::line_patch(header, hunk, i),
+            Some(i) => git::line_patch(header, hunk, i, discard),
             None => Some(format!("{header}{hunk}")),
         }
     }
-}
-
-fn hunk_numbers(header: &str) -> (u32, u32) {
-    let mut parts = header.split_whitespace().skip(1).take(2).map(|part| {
-        part.trim_start_matches(['-', '+'])
-            .split(',')
-            .next()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0)
-    });
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
 // Each cell retains its source patch index for independent line staging.
@@ -6342,6 +6870,30 @@ mod diff_tests {
     use crate::git::Preview;
 
     #[test]
+    fn two_pictures_are_compared_pixel_by_pixel() {
+        use ::image::{ImageFormat, Rgba, RgbaImage};
+        let png = |picture: RgbaImage| {
+            let mut bytes = Vec::new();
+            picture.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png).unwrap();
+            bytes
+        };
+        // The new picture is a pixel wider, and its first pixel turned from red to yellow.
+        let before = png(RgbaImage::from_pixel(2, 1, Rgba([255, 0, 0, 255])));
+        let mut wider = RgbaImage::from_pixel(3, 1, Rgba([255, 0, 0, 255]));
+        wider.put_pixel(0, 0, Rgba([255, 255, 0, 255]));
+        let after = png(wider);
+        assert_eq!(super::dimensions(&after), Some((3, 1)));
+        let difference = super::difference(&before, &after).unwrap();
+        let read = ::image::load_from_memory(&difference.bytes).unwrap().to_rgba8();
+        assert_eq!(read.dimensions(), (3, 1));
+        assert_eq!(read.get_pixel(0, 0), &Rgba([0, 255, 0, 255]));
+        assert_eq!(read.get_pixel(1, 0), &Rgba([0, 0, 0, 255]));
+        // Where only the new picture is, all of it differs.
+        assert_eq!(read.get_pixel(2, 0), &Rgba([255, 0, 0, 255]));
+        assert!(super::difference(b"not a picture", &after).is_none());
+    }
+
+    #[test]
     fn only_complete_hunks_can_stage_from_a_limited_preview() {
         let header = "diff --git a/x b/x\n--- a/x\n+++ b/x\n";
         let first = "@@ -1,2 +1,3 @@\n a\n+added\n b\n";
@@ -6350,15 +6902,16 @@ mod diff_tests {
             text: format!("{header}{first}{partial}"),
             truncated: true,
             images: None,
+            starts: Vec::new(),
         };
         let index = PatchIndex::new(&preview);
         assert_eq!(
-            index.stage_patch(&preview.text, 0, None),
+            index.stage_patch(&preview.text, 0, None, false),
             Some(format!("{header}{first}"))
         );
-        assert!(index.stage_patch(&preview.text, 0, Some(1)).is_some());
-        assert!(index.stage_patch(&preview.text, 1, None).is_none());
-        assert!(index.stage_patch(&preview.text, 1, Some(1)).is_none());
+        assert!(index.stage_patch(&preview.text, 0, Some(1), false).is_some());
+        assert!(index.stage_patch(&preview.text, 1, None, false).is_none());
+        assert!(index.stage_patch(&preview.text, 1, Some(1), false).is_none());
     }
 
     #[test]
@@ -6379,7 +6932,7 @@ mod diff_tests {
 }
 
 fn diff_row(line: String, gutters: &[Option<u32>], cx: &App) -> Div {
-    diff_row_pair(line, gutters, None, None, cx)
+    diff_row_pair(line, gutters, None, None, syntax::Open::Code, cx)
 }
 
 fn diff_row_pair(
@@ -6387,6 +6940,7 @@ fn diff_row_pair(
     gutters: &[Option<u32>],
     paired: Option<&str>,
     language: Option<&syntax::Language>,
+    mut open: syntax::Open,
     cx: &App,
 ) -> Div {
     let line = line.replace('\t', "    ");
@@ -6427,7 +6981,7 @@ fn diff_row_pair(
     let dark = usize::from(cx.theme().is_dark());
     let code = language
         .filter(|_| matches!(prefix, ' ' | '+' | '-'))
-        .and_then(|language| Some(syntax::tokens(line.get(1..)?, language)))
+        .and_then(|language| Some(syntax::tokens(line.get(1..)?, language, &mut open)))
         .unwrap_or_default()
         .into_iter()
         .map(|(range, token)| {
@@ -6436,6 +6990,9 @@ fn diff_row_pair(
                 syntax::Token::String => rgb(STRING[dark]).into(),
                 syntax::Token::Number => rgb(NUMBER[dark]).into(),
                 syntax::Token::Keyword => rgb(KEYWORD[dark]).into(),
+                syntax::Token::Type => rgb(TYPE[dark]).into(),
+                syntax::Token::Function => rgb(FUNCTION[dark]).into(),
+                syntax::Token::Operator => rgb(OPERATOR[dark]).into(),
             };
             (range.start + 1..range.end + 1, HighlightStyle::color(color))
         })

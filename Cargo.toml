@@ -1,6 +1,6 @@
 [package]
 name = "gitdesk"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "An independent take on GitHub Desktop made in Rust with Zed's GPUI"
 license = "MIT"
@@ -15,7 +15,11 @@ async-channel = "2"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 gpui-component = "=0.11.0"
+# Already in the tree through GPUI; GitDesk reads picture sizes and works out differences.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 raw-window-handle = "0.6"
+# Already in the tree through GPUI; GitDesk checks commits against GitHub's ruleset patterns.
+regex = "1"
 serde_json = "1"
 
 # Each platform's screen-reader bridge: UI Automation, NSAccessibility and AT-SPI.

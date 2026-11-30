@@ -228,6 +228,10 @@ pub struct Snapshot {
     pub operation: Option<&'static str>,
     /// Commits on this branch that its upstream does not have yet.
     pub unpushed: HashSet<String>,
+    /// Tags made in GitDesk that the next push sends.
+    pub unpushed_tags: Vec<String>,
+    /// Local branches last switched to, newest first, apart from the current one.
+    pub recent: Vec<String>,
 }
 
 /// A change to the order of the current branch's own commits.
@@ -914,7 +918,14 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
         HashSet::new()
     };
     let (local, remote, tags) = ref_lists(&root)?;
+    let unpushed_tags = queued_tags(&root)
+        .into_iter()
+        .filter(|name| tags.iter().any(|(tag, _)| tag == name))
+        .collect();
+    let recent = recent_branches(&root, &local, &branch);
     Ok(Snapshot {
+        unpushed_tags,
+        recent,
         branch,
         upstream,
         origin: git(&root, &["remote", "get-url", "origin"])
@@ -938,6 +949,100 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     })
 }
 
+/// Up to five local branches last switched to, newest first, apart from `current`.
+fn recent_branches(root: &Path, local: &[String], current: &str) -> Vec<String> {
+    let moves = git(root, &["reflog", "-n", "500", "--format=%gs", "HEAD"]).unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for line in moves.lines() {
+        let Some((from, to)) = line
+            .strip_prefix("checkout: moving from ")
+            .and_then(|names| names.split_once(" to "))
+        else {
+            continue;
+        };
+        // The branch moved to is the newer of the two.
+        for name in [to, from] {
+            if name != current && local.iter().any(|branch| branch == name) && !found.iter().any(|seen| seen == name) {
+                found.push(name.to_owned());
+            }
+        }
+        if found.len() >= 5 {
+            break;
+        }
+    }
+    found.truncate(5);
+    found
+}
+
+/// Where GitDesk notes the tags it made that are still to be pushed, beside Git's own files.
+fn tag_queue(root: &Path) -> Result<PathBuf> {
+    let common = git(root, &["rev-parse", "--git-common-dir"])?;
+    Ok(root.join(common.trim_end()).join("gitdesk-tags-to-push"))
+}
+
+/// The tags made in GitDesk that the next push sends.
+pub fn queued_tags(root: &Path) -> Vec<String> {
+    tag_queue(root)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.lines().filter(|name| !name.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn set_queued_tags(root: &Path, names: &[String]) -> Result<()> {
+    let path = tag_queue(root)?;
+    let written = if names.is_empty() {
+        std::fs::remove_file(&path).or_else(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        })
+    } else {
+        std::fs::write(&path, names.join("\n") + "\n")
+    };
+    written.map_err(|error| format!("Could not note the tags to push. {error}"))
+}
+
+/// Makes a tag at `commit`, to be pushed with the next push, as GitHub Desktop does.
+pub fn create_tag(root: &Path, name: &str, commit: &str) -> Result<String> {
+    git(root, &["tag", "--", name, commit])?;
+    let mut queued = queued_tags(root);
+    if !queued.iter().any(|queued| queued == name) {
+        queued.push(name.to_owned());
+    }
+    set_queued_tags(root, &queued)?;
+    Ok(String::new())
+}
+
+/// Deletes a tag here, and from the tags still to be pushed.
+pub fn delete_tag(root: &Path, name: &str) -> Result<String> {
+    git(root, &["tag", "--delete", "--", name])?;
+    let queued: Vec<String> = queued_tags(root).into_iter().filter(|queued| queued != name).collect();
+    set_queued_tags(root, &queued)?;
+    Ok(String::new())
+}
+
+/// What a pull request from the current branch would bring into origin's default branch:
+/// that branch, how many commits, and their changes together.
+pub fn pull_request_preview(root: &Path) -> Result<(String, usize, Preview)> {
+    let base = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        .ok()
+        .map(|base| base.trim().to_owned())
+        .or_else(|| {
+            ["origin/main", "origin/master"]
+                .into_iter()
+                .find(|base| git(root, &["rev-parse", "--verify", "--quiet", base]).is_ok())
+                .map(str::to_owned)
+        })
+        .ok_or("GitDesk cannot tell which branch a pull request would go into. Fetch from origin, then try again.")?;
+    let commits = git(root, &["rev-list", "--count", &format!("{base}..HEAD")])?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    // Three dots: the changes since the branches parted, as GitHub shows them.
+    let preview = preview(root, &["diff", "--no-color", &format!("{base}...HEAD"), "--"])?;
+    Ok((base, commits, preview))
+}
+
 pub const PREVIEW_LINES: usize = 2500;
 const PREVIEW_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
@@ -946,6 +1051,9 @@ pub struct Preview {
     pub truncated: bool,
     /// The file before and after the change, when it is a picture GitDesk can draw.
     pub images: Option<[Option<Vec<u8>>; 2]>,
+    /// What each hunk starts inside of on its old and new side: a comment or string that
+    /// began above it in the file. In the order the hunks appear.
+    pub starts: Vec<[crate::syntax::Open; 2]>,
 }
 
 impl From<String> for Preview {
@@ -1065,11 +1173,163 @@ pub fn preview(root: &Path, args: &[&str]) -> Result<Preview> {
         let text =
             String::from_utf8(bytes).map_err(|_| "This file cannot be previewed as UTF-8 text.")?;
         Ok(Preview {
+            starts: hunk_starts(root, &text),
             text,
             truncated,
             images: None,
         })
     })
+}
+
+/// The first old and new line numbers of a hunk header such as `@@ -3,4 +3,5 @@`.
+pub fn hunk_numbers(header: &str) -> (u32, u32) {
+    let mut parts = header.split_whitespace().skip(1).take(2).map(|part| {
+        part.trim_start_matches(['-', '+'])
+            .split(',')
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    });
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// What each hunk of the diff `text` starts inside of, on its old and new side: a comment or
+/// string opened above it, which only the lines of the file before the hunk can show.
+fn hunk_starts(root: &Path, text: &str) -> Vec<[crate::syntax::Open; 2]> {
+    use crate::syntax::{self, Open};
+    struct File {
+        language: Option<&'static syntax::Language>,
+        /// The objects of the old and new file.
+        ids: [String; 2],
+        /// Where the new file is in the working tree.
+        path: Option<String>,
+        /// Each hunk's place among all of them, and its first old and new line.
+        hunks: Vec<(usize, [u32; 2])>,
+    }
+    let mut files: Vec<File> = Vec::new();
+    let mut count = 0;
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            files.push(File {
+                language: syntax::language(line.trim_end().trim_end_matches('"')),
+                ids: Default::default(),
+                path: None,
+                hunks: Vec::new(),
+            });
+            continue;
+        }
+        let Some(file) = files.last_mut() else {
+            continue;
+        };
+        if line.starts_with("@@ ") {
+            let (old, new) = hunk_numbers(line);
+            file.hunks.push((count, [old, new]));
+            count += 1;
+        } else if !file.hunks.is_empty() {
+            // A line inside a hunk is not a header, whatever it begins with.
+        } else if let Some((old, new)) = line
+            .strip_prefix("index ")
+            .and_then(|ids| ids.split(' ').next()?.split_once(".."))
+        {
+            file.ids = [old.to_owned(), new.to_owned()];
+        } else if let Some(path) = line.strip_prefix("+++ b/") {
+            file.path = Some(path.to_owned());
+        }
+    }
+    let mut starts = vec![[Open::Code; 2]; count];
+    let wanted: Vec<(&File, &syntax::Language)> = files
+        .iter()
+        .filter_map(|file| Some((file, file.language.filter(|language| language.spans_lines())?)))
+        .filter(|(file, _)| file.hunks.iter().any(|(_, first)| first.iter().any(|line| *line > 1)))
+        .collect();
+    if wanted.is_empty() {
+        return starts;
+    }
+    let ids: Vec<&str> = wanted.iter().flat_map(|(file, _)| file.ids.iter().map(String::as_str)).collect();
+    let mut contents = blobs(root, &ids).into_iter();
+    for (file, language) in wanted {
+        for side in 0..2 {
+            let mut content = contents.next().flatten();
+            // A change in the working tree is not in Git's store until it is staged.
+            if content.is_none()
+                && side == 1
+                && let Some(path) = &file.path
+            {
+                content = std::fs::read(root.join(path)).ok();
+            }
+            let Some(content) = content else {
+                continue;
+            };
+            let content = String::from_utf8_lossy(&content);
+            let (mut lines, mut read, mut open) = (content.lines(), 1, Open::Code);
+            for (place, first) in &file.hunks {
+                while read < first[side] {
+                    let Some(line) = lines.next() else {
+                        break;
+                    };
+                    syntax::tokens(line, language, &mut open);
+                    read += 1;
+                }
+                starts[*place][side] = open;
+            }
+        }
+    }
+    starts
+}
+
+/// The contents of the objects `ids` in Git's store, in order. One Git does not have is None.
+fn blobs(root: &Path, ids: &[&str]) -> Vec<Option<Vec<u8>>> {
+    let none = || vec![None; ids.len()];
+    let child = git_process(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return none();
+    };
+    // An id Git cannot read is answered as missing, as long as there is one to read.
+    let input: String = ids
+        .iter()
+        .map(|id| format!("{}\n", if id.is_empty() { "0000000" } else { id }))
+        .collect();
+    let stdin = child.stdin.take();
+    // Written while the answer is read, so that a long answer cannot hold up the question.
+    let writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+    });
+    let output = child.wait_with_output();
+    let _ = writer.join();
+    let Ok(output) = output else {
+        return none();
+    };
+    let mut rest = &output.stdout[..];
+    let mut found = Vec::new();
+    for _ in ids {
+        // Each answer is "<id> blob <size>", the bytes and a line break, or "<id> missing".
+        let Some(end) = rest.iter().position(|byte| *byte == b'\n') else {
+            found.push(None);
+            continue;
+        };
+        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        let mut parts = header.split(' ').skip(1);
+        let size = match (parts.next(), parts.next()) {
+            (Some("blob"), Some(size)) => size.parse::<usize>().ok(),
+            _ => None,
+        };
+        match size.filter(|size| *size < rest.len()) {
+            Some(size) => {
+                found.push(Some(rest[..size].to_vec()));
+                rest = &rest[size + 1..];
+            }
+            None => found.push(None),
+        }
+    }
+    found
 }
 
 /// A changed submodule is shown as the commits it gained and lost, and whether it has work
@@ -1355,41 +1615,20 @@ fn format_blame(output: &str) -> String {
 }
 
 /// The files a new repository starts with.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Starter {
     pub readme: bool,
-    /// Which of [`IGNORES`] to write. The first is none.
-    pub ignore: usize,
-    /// Which of [`LICENSES`] to write. The first is none.
-    pub license: usize,
+    /// The name of GitHub's `.gitignore` template to write.
+    pub ignore: Option<String>,
+    /// The key and name of GitHub's license to write.
+    pub license: Option<(String, String)>,
+    /// Whether the files are committed, rather than left for the user to read and commit.
+    pub commit: bool,
 }
 
-/// `.gitignore` files to start from: the name in the list, the label once it is chosen, and
-/// the text.
-/// shortcut: a few short lists written for GitDesk, not GitHub's collection of templates;
-/// add a row when a language is missed.
-pub const IGNORES: [(&str, &str, &str); 8] = [
-    ("None", ".gitignore: none", ""),
-    ("C and C++", ".gitignore: C and C++", "build/\n*.o\n*.obj\n*.a\n*.lib\n*.so\n*.dll\n*.dylib\n*.exe\n*.out\n"),
-    ("C#", ".gitignore: C#", "bin/\nobj/\n.vs/\n*.user\n"),
-    ("Go", ".gitignore: Go", "*.exe\n*.exe~\n*.dll\n*.so\n*.dylib\n*.test\n*.out\ngo.work\n"),
-    ("Java", ".gitignore: Java", "*.class\n*.jar\n*.war\ntarget/\nbuild/\n.gradle/\n"),
-    ("Node", ".gitignore: Node", "node_modules/\ndist/\n.env\nnpm-debug.log*\n"),
-    ("Python", ".gitignore: Python", "__pycache__/\n*.py[cod]\n.venv/\nvenv/\nbuild/\ndist/\n*.egg-info/\n.pytest_cache/\n"),
-    ("Rust", ".gitignore: Rust", "/target/\n"),
-];
-
-/// Licenses to start from, as [`IGNORES`] is laid out.
-pub const LICENSES: [(&str, &str, &str); 4] = [
-    ("None", "License: none", ""),
-    ("MIT", "License: MIT", include_str!("../assets/licenses/MIT.txt")),
-    ("Apache 2.0", "License: Apache 2.0", include_str!("../assets/licenses/Apache-2.0.txt")),
-    ("GNU GPL 3.0", "License: GNU GPL 3.0", include_str!("../assets/licenses/GPL-3.0.txt")),
-];
-
-/// Creates the repository `name` in `parent` with the files of `starter`, which are left
-/// for the user to read and commit.
-pub fn new_repo(parent: &Path, name: &str, starter: Starter) -> Result<PathBuf> {
+/// Creates the repository `name` in `parent` with `files`, each a name and its text. They are
+/// committed as the first commit when `commit` is set.
+pub fn new_repo(parent: &Path, name: &str, files: &[(&str, String)], commit: bool) -> Result<PathBuf> {
     let path = new_path(parent, name)?;
     git(
         parent,
@@ -1400,25 +1639,32 @@ pub fn new_repo(parent: &Path, name: &str, starter: Starter) -> Result<PathBuf> 
             path.to_str().ok_or("Unsupported directory name.")?,
         ],
     )?;
-    let write = |file: &str, text: String| {
-        std::fs::write(path.join(file), text).map_err(|error| format!("Could not write {file}. {error}"))
-    };
-    if starter.readme {
-        write("README.md", format!("# {name}\n"))?;
+    for (file, text) in files {
+        std::fs::write(path.join(file), text).map_err(|error| format!("Could not write {file}. {error}"))?;
     }
-    if let Some((_, _, text)) = IGNORES.get(starter.ignore).filter(|_| starter.ignore > 0) {
-        write(".gitignore", text.to_string())?;
-    }
-    if let Some((_, _, text)) = LICENSES.get(starter.license).filter(|_| starter.license > 0) {
-        // The MIT text names its year and holder. Without a Git user name the holder stays
-        // a blank to fill in.
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let year = year_of(now.map_or(0, |since| since.as_secs())).to_string();
-        let holder = git(&path, &["config", "user.name"]).unwrap_or_default();
-        let holder = Some(holder.trim()).filter(|name| !name.is_empty()).unwrap_or("[fullname]");
-        write("LICENSE", text.replace("[year]", &year).replace("[fullname]", holder))?;
+    if commit && !files.is_empty() {
+        let names: Vec<_> = files.iter().map(|(file, _)| *file).collect();
+        git(&path, &[&["add", "--"][..], &names].concat())
+            .and_then(|_| git(&path, &["commit", "--quiet", "-m", "Initial commit"]))
+            .map_err(|error| {
+                format!(
+                    "{} was made, but Git could not commit its files. {}",
+                    path.display(),
+                    error.lines().next().unwrap_or_default()
+                )
+            })?;
     }
     Ok(path)
+}
+
+/// `text`, a license from GitHub, with its year and holder filled in. Without a Git user name
+/// in `directory`, the holder stays a blank to fill in.
+pub fn fill_license(text: &str, directory: &Path) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let year = year_of(now.map_or(0, |since| since.as_secs())).to_string();
+    let holder = git(directory, &["config", "user.name"]).unwrap_or_default();
+    let holder = Some(holder.trim()).filter(|name| !name.is_empty()).unwrap_or("[fullname]");
+    text.replace("[year]", &year).replace("[fullname]", holder)
 }
 
 /// The year, in UTC, of a moment given in seconds since 1970.
@@ -1537,6 +1783,22 @@ pub fn push_to_fork(root: &Path, fork: &str, progress: &Progress) -> Result<Stri
     }
 }
 
+/// Runs the push `args`, sending the tags made in GitDesk along with the branch. Other local
+/// tags stay behind. Once the push is through, the tags are no longer waiting.
+fn push_with_tags(root: &Path, args: &[&str], progress: &Progress) -> Result<String> {
+    let tags: Vec<String> = queued_tags(root)
+        .into_iter()
+        .filter(|name| git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/tags/{name}")]).is_ok())
+        .collect();
+    let refspecs: Vec<String> = tags.iter().map(|name| format!("refs/tags/{name}")).collect();
+    let mut all = args.to_vec();
+    all.extend(refspecs.iter().map(String::as_str));
+    let pushed = transfer(root, &all, progress)?;
+    let left: Vec<String> = queued_tags(root).into_iter().filter(|name| !tags.contains(name)).collect();
+    set_queued_tags(root, &left)?;
+    Ok(pushed)
+}
+
 /// Pushes the current branch. `force` overwrites the upstream only if it has not moved since
 /// the last fetch.
 pub fn push_current(root: &Path, force: bool, progress: &Progress) -> Result<String> {
@@ -1560,11 +1822,11 @@ pub fn push_current(root: &Path, force: bool, progress: &Progress) -> Result<Str
                 args.push("--force-with-lease");
             }
             args.extend(["--", remote, &refspec]);
-            transfer(root, &args, progress)
+            push_with_tags(root, &args, progress)
         }
         (None, None) => {
             let refspec = format!("HEAD:refs/heads/{branch}");
-            transfer(
+            push_with_tags(
                 root,
                 &[
                     "-c",
@@ -1689,7 +1951,10 @@ pub fn working_copy(root: &Path, path: &str) -> WorkingCopy {
     copy
 }
 
-pub fn line_patch(file_header: &str, hunk: &str, index: usize) -> Option<String> {
+/// The patch for one line of a working-tree hunk. Staging applies it to the index, where the
+/// hunk's other additions do not exist yet; discarding reverses it on the file, where they do,
+/// so `discard` keeps them as context and leaves out the other removals instead.
+pub fn line_patch(file_header: &str, hunk: &str, index: usize, discard: bool) -> Option<String> {
     let mut source = hunk.split_terminator('\n');
     let range = source
         .next()?
@@ -1710,11 +1975,14 @@ pub fn line_patch(file_header: &str, hunk: &str, index: usize) -> Option<String>
     for (line_index, line) in source.enumerate() {
         let (prefix, text) = line.split_at_checked(1)?;
         let keep = match (prefix, line_index == index) {
-            (" ", _) | ("-", false) => " ",
+            (" ", _) => " ",
             ("-", true) | ("+", true) => {
                 selected = true;
                 prefix
             }
+            ("-", false) if discard => continue,
+            ("-", false) => " ",
+            ("+", false) if discard => " ",
             ("+", false) => continue,
             _ => return None,
         };
@@ -2225,16 +2493,24 @@ mod changed_files_tests {
     fn a_new_repository_starts_with_the_files_asked_for() {
         let parent = std::env::temp_dir().join(format!("gitdesk-starter-{}", std::process::id()));
         std::fs::create_dir_all(&parent).unwrap();
-        let starter = super::Starter { readme: true, ignore: 1, license: 1 };
-        let root = super::new_repo(&parent, "demo", starter).unwrap();
+        let license = super::fill_license("Copyright (c) [year] [fullname]\n", &parent);
+        assert!(!license.contains("[year]") && license.starts_with("Copyright (c) 2"), "{license}");
+        let files = [("README.md", "# demo\n".to_owned()), ("LICENSE", license.clone())];
+        let root = super::new_repo(&parent, "demo", &files, false).unwrap();
         let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
         assert_eq!(read("README.md"), "# demo\n");
-        assert_eq!(read(".gitignore"), super::IGNORES[1].2);
-        let license = read("LICENSE");
-        assert!(license.starts_with("MIT License") && !license.contains("[year]"), "{license}");
+        assert_eq!(read("LICENSE"), license);
+        // Left for the user to commit.
+        assert!(super::git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err());
         // Nothing is written that was not asked for.
-        let plain = super::new_repo(&parent, "plain", super::Starter::default()).unwrap();
+        let plain = super::new_repo(&parent, "plain", &[], true).unwrap();
         assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 1);
+        // The first commit needs a Git identity, which a build machine may not have.
+        if super::git(&parent, &["config", "user.email"]).is_ok() {
+            let committed = super::new_repo(&parent, "committed", &files, true).unwrap();
+            let listed = super::git(&committed, &["ls-tree", "--name-only", "HEAD"]).unwrap();
+            assert_eq!(listed.lines().collect::<Vec<_>>(), ["LICENSE", "README.md"]);
+        }
         assert_eq!(
             [0, 946_684_799, 946_684_800, 951_782_400, 1_700_000_000].map(super::year_of),
             [1970, 1999, 2000, 2000, 2023]
@@ -2297,6 +2573,29 @@ mod changed_files_tests {
     }
 
     #[test]
+    fn a_hunk_inside_a_comment_starts_inside_it() {
+        use crate::syntax::Open;
+        let mut text = String::from("int a;\n/* Notes\n");
+        for n in 0..20 {
+            text.push_str(&format!("line {n}\n"));
+        }
+        text.push_str("*/\nint b;\n");
+        let root = repository("comment-hunk", "a.c", &text);
+        // The change is far below the comment's first line, and so is the hunk.
+        std::fs::write(root.join("a.c"), text.replace("line 15", "line fifteen")).unwrap();
+        let inside = [[Open::Comment("*/"); 2]];
+        let working = super::preview(&root, &["diff", "--no-color", "--", "a.c"]).unwrap();
+        assert!(working.text.contains("@@ -15,"), "{}", working.text);
+        assert_eq!(working.starts, inside);
+        // Staged, the new file is read from Git's store rather than the working tree.
+        super::git(&root, &["add", "a.c"]).unwrap();
+        std::fs::write(root.join("a.c"), "").unwrap();
+        let staged = super::preview(&root, &["diff", "--cached", "--no-color", "--", "a.c"]).unwrap();
+        assert_eq!(staged.starts, inside);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn both_sides_of_a_changed_picture_are_read() {
         let root = repository("picture", "logo.PNG", "old");
         std::fs::write(root.join("logo.PNG"), "staged").unwrap();
@@ -2327,11 +2626,75 @@ mod changed_files_tests {
         let diff = super::diff(&root, &file, false, false, false).unwrap().text;
         let (header, hunk) = diff.split_at(diff.find("@@").unwrap());
         // The hunk reads " a", "-b", "+B", " c", "+d"; the last line is the one staged.
-        let patch = super::line_patch(header, hunk, 4).unwrap();
+        let patch = super::line_patch(header, hunk, 4, false).unwrap();
         super::stage_patch(&root, &patch).unwrap();
         let staged = super::git(&root, &["show", ":notes.txt"]).unwrap();
         assert_eq!(staged, "a\nb\nc\nd\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_line_is_discarded_alone() {
+        let root = repository("discard-line", "notes.txt", "a\nb\nc\n");
+        let file = super::FileChange {
+            path: "notes.txt".into(),
+            index: ' ',
+            work_tree: 'M',
+        };
+        let read = || std::fs::read_to_string(root.join("notes.txt")).unwrap();
+        let line = |index: usize| {
+            let diff = super::diff(&root, &file, false, false, false).unwrap().text;
+            let (header, hunk) = diff.split_at(diff.find("@@").unwrap());
+            super::line_patch(header, hunk, index, true).unwrap()
+        };
+        std::fs::write(root.join("notes.txt"), "a\nB\nc\nd\n").unwrap();
+        // The hunk reads " a", "-b", "+B", " c", "+d". Discarding "+d" keeps the other change.
+        super::discard_patch(&root, &line(4)).unwrap();
+        assert_eq!(read(), "a\nB\nc\n");
+        // Discarding "-b" brings b back beside B; discarding "+B" then leaves the file as it was.
+        super::discard_patch(&root, &line(1)).unwrap();
+        assert_eq!(read(), "a\nb\nB\nc\n");
+        super::discard_patch(&root, &line(2)).unwrap();
+        assert_eq!(read(), "a\nb\nc\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tags_made_here_go_with_the_next_push_and_recent_branches_are_listed() {
+        let _one = ONE_TRANSFER.lock().unwrap_or_else(|e| e.into_inner());
+        let root = repository("tags-push", "a.txt", "a\n");
+        let git = |args: &[&str]| super::git(&root, args).unwrap();
+        let remote = std::env::temp_dir().join(format!("gitdesk-tags-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&remote);
+        let at = remote.to_str().unwrap().to_owned();
+        super::git(&std::env::temp_dir(), &["init", "--quiet", "--bare", &at]).unwrap();
+        git(&["remote", "add", "origin", &at]);
+        let progress = super::Progress::default();
+        super::push_current(&root, false, &progress).unwrap();
+        // A tag made outside GitDesk is not pushed; one made here is, and then no longer waits.
+        git(&["tag", "outside"]);
+        super::create_tag(&root, "v1", "HEAD").unwrap();
+        super::create_tag(&root, "dropped", "HEAD").unwrap();
+        super::delete_tag(&root, "dropped").unwrap();
+        assert_eq!(super::snapshot(&root).unwrap().unpushed_tags, ["v1"]);
+        super::push_current(&root, false, &progress).unwrap();
+        let tags = super::git(&remote, &["tag", "--list"]).unwrap();
+        assert_eq!(tags.trim(), "v1");
+        assert!(super::queued_tags(&root).is_empty());
+        // Branches switched to most recently come first, without the current one.
+        for args in [&["branch", "one"][..], &["branch", "two"], &["switch", "one"], &["switch", "two"], &["switch", "main"]] {
+            git(args);
+        }
+        assert_eq!(super::snapshot(&root).unwrap().recent, ["two", "one"]);
+        // A pull request from main would bring its one new commit into origin's main.
+        std::fs::write(root.join("a.txt"), "a\nb\n").unwrap();
+        git(&["commit", "--quiet", "-am", "More"]);
+        git(&["fetch", "--quiet", "origin"]);
+        let (base, commits, preview) = super::pull_request_preview(&root).unwrap();
+        assert_eq!((base.as_str(), commits), ("origin/main", 1));
+        assert!(preview.text.contains("+b"), "{}", preview.text);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
     }
 
     #[test]

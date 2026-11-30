@@ -127,13 +127,13 @@ pub fn release() -> Result<()> {
         system::give(Some(before.trim()).filter(|before| !before.is_empty()))?;
     }
     crate::settings_write("links-before", "")?;
-    crate::settings_write("links", "")
+    crate::settings_write("links", "off")
 }
 
-/// Takes the links again when they were taken before. GitHub Desktop takes them back each
+/// Takes the links unless the user handed them back. GitHub Desktop takes them back each
 /// time it starts.
 pub fn renew() -> bool {
-    if crate::settings_read("links").trim() == "on" {
+    if crate::settings_read("links").trim() != "off" {
         let _ = catch();
     }
     caught()

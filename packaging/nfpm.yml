@@ -28,7 +28,10 @@ contents:
 overrides:
   deb:
     depends: [git, libc6 (>= 2.39), libstdc++6, libfontconfig1, libfreetype6, libxcb1, libxkbcommon-x11-0, libx11-xcb1, libwayland-client0, libvulkan1]
+    # Spellcheck in the commit fields.
+    recommends: [hunspell, hunspell-en-us]
   rpm:
     depends: [git, glibc >= 2.39, libstdc++, fontconfig, freetype, libxcb, libxkbcommon-x11, libX11-xcb, libwayland-client, vulkan-loader]
+    recommends: [hunspell, hunspell-en-US]
   archlinux:
     depends: [git, glibc, gcc-libs, fontconfig, freetype2, libxcb, libxkbcommon-x11, libx11, wayland, vulkan-icd-loader]

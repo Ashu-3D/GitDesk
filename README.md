@@ -40,22 +40,21 @@ GitDesk also uses the same Git credentials as fetch, pull and push for its GitHu
 
 | | GitHub Desktop | GitDesk |
 | --- | --- | --- |
-| Diffs | Syntax highlighting for more languages, and swipe, onion-skin and difference views of a changed image | Colors for comments, strings, numbers and keywords in common languages; a changed image shown before and after, side by side |
-| Spellcheck | On every system, with unknown words underlined as you type | On Windows only, listed under the commit fields with a fix to click |
-| New repositories | Every `.gitignore` template and license that GitHub offers, and a first commit made for you | A README, seven `.gitignore` starters and the MIT, Apache 2.0 and GNU GPL 3.0 licenses, left for you to commit |
-| Opening from elsewhere | Links and the `github` command reach the window that is already open | Each link and each `gitdesk` command opens a new window |
 | Installers | Code-signed and notarized | Not code-signed yet, so Windows and macOS warn the first time you open them |
-| Track record | Years of releases and a large user base | A young project on its 1.0 release |
+| Track record | Years of releases and a large user base | A young project; 1.0 came out in November 2026 |
 
 Both apps offer:
 
-- Split and unified diffs that can widen to the whole file, staging of single lines, amend, co-authors, and a list of what changed inside a submodule.
-- Undo, revert, cherry-pick, reset to a commit, and tags you can create and delete.
+- Split and unified diffs that can widen to the whole file, staging and discarding of single lines, amend, co-authors, and a list of what changed inside a submodule.
+- Syntax colors in diffs for more than 30 languages, for keywords, types, function names and operators as well as comments, strings and numbers, with a comment or string that spans several lines colored throughout, and side-by-side, swipe, onion-skin and difference views of a changed image.
+- Spellcheck of the commit message on every system each app runs on, with unknown words underlined where you type them and fixes in the right-click menu.
+- New repositories that start with any `.gitignore` template and license GitHub offers, and a first commit made for you.
+- Undo, revert, cherry-pick, reset to a commit, and tags you can create, push with your next push, and delete.
 - Commits you drag to reorder them, onto one another to squash them, or onto a branch to cherry-pick them there. Shift selects commits in a row, shown as one diff; Ctrl picks any commits to cherry-pick or squash together.
 - Emoji, `@mention` and `#issue` suggestions while you write a commit message.
 - Worktrees you can create, open, rename and delete, a choice between bringing uncommitted work to another branch and leaving it behind, and a warning before a merge that will conflict.
-- A fetch in the background, an offer to fork a repository you cannot push to, pull request lists with checks, desktop notifications for failed checks and pull request reviews, and GitHub Enterprise repositories.
-- github.com’s **Open with GitHub Desktop** links, a command that opens a folder from a terminal, and updates that install themselves on Windows and macOS.
+- A warning before you commit to a branch GitHub protects, a commit that breaks the repository’s rulesets stopped before it is made, a fetch in the background, an offer to fork a repository you cannot push to, a preview of a pull request before you open it, recently used branches at the top of the branch list, pull request lists with checks, desktop notifications for failed checks and pull request reviews, and GitHub Enterprise repositories.
+- github.com’s **Open with GitHub Desktop** links and a command that opens a folder from a terminal, both reaching the window that is already open, and updates that install themselves on Windows and macOS.
 - An AI model that writes a commit message or suggests how to resolve a conflict: GitHub Desktop through Copilot, GitDesk through Claude with your own Anthropic API key.
 
 ## Install
@@ -103,7 +102,7 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 ### Changes and commits
 
 - Switch between split and unified diffs, and ignore whitespace changes. **Show whole file** shows every line of the file around its changes. A changed submodule lists the commits it gained and lost. Partially staged files have separate staged and working-tree rows.
-- Diffs color the comments, strings, numbers and keywords of common programming languages. A changed image shows its before and after versions side by side.
+- Diffs color the comments, strings, numbers, keywords, types, function names and operators of more than 30 programming languages. A comment or string that spans several lines is colored throughout, even when the change is far below where it began. A changed image shows its before and after versions side by side, or in one frame: **Swipe** wipes the new version over the old, **Onion skin** fades it in, and **Difference** shows black where the two agree and brighter colors the more they differ.
 
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/image-light.png">
@@ -111,12 +110,12 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
   </picture>
 
 - Every changed file shows how many lines it adds and removes, and the list totals what is staged.
-- Stage or discard a single hunk, or select individual lines to stage.
+- Stage or discard a single hunk, or select individual lines to stage. Right-click a changed line and choose **Discard this line** to undo just that line in the file.
 - Select several changed files to act on them together. <kbd>Ctrl</kbd>-click (<kbd>Cmd</kbd>-click on macOS) adds or removes one file, and <kbd>Shift</kbd>-click selects every file from the open one to the one you click. A selected file’s checkbox, **Include**, **Exclude**, and **Discard** then apply to the whole selection.
 - Right-click a changed file, or choose **File actions**, to include or exclude it, discard its changes, add it to `.gitignore`, copy its path, or open it.
 - Amend the last commit and add a co-author from **More options**.
 - Type `:`, `@` or `#` in the commit summary or description, and GitDesk suggests GitHub’s emoji, the repository’s contributors, or its issues and pull requests. Click a suggestion to put it in. Suggestions need a GitHub sign-in and a github.com repository.
-- On Windows, words the system spell checker does not know are listed under the commit fields, with a fix to click when the checker has one. Code in backticks, paths, mentions and CamelCase names are left alone.
+- Words the spell checker does not know are underlined in the commit summary and description. Right-click one for up to three fixes, or click the fix listed under the fields. GitDesk uses the system’s checker on Windows and macOS, and Hunspell or Aspell on Linux when one is installed. Code in backticks, paths, mentions and CamelCase names are left alone.
 - **Show blame**, in **File actions**, lists the date, commit and author of every line of a file.
 
   <picture>
@@ -141,7 +140,8 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 </picture>
 
 - Browse commit history with an optional branch graph, and inspect each commit’s files and diff in a split or unified view.
-- Create a branch or tag from any commit, delete a tag, revert a commit, or undo the latest one.
+- Create a branch or tag from any commit, delete a tag, revert a commit, or undo the latest one. A tag you create goes to the remote with your next push, and **Push** counts it when it is all there is to send. Tags made outside GitDesk stay local.
+- **Recent branches**, at the top of Branches, lists the five branches you switched to last.
 - Reorder or squash commits that are not pushed yet by dragging them. Drop a commit on another to squash it into that one, or on the top or bottom edge of another to move it there. **Move up**, **Move down** and **Squash into previous commit** in **Commit actions** do the same from the keyboard. Uncommitted work is kept, staged as it was. If Git cannot replay the commits in the new order, nothing changes.
 - With a GitHub sign-in, History shows each author’s GitHub picture beside the newest hundred pushed commits of a github.com repository.
 - Hold Shift and click a second commit to select every commit between the two, or use **Also select previous commit** in **Commit actions**. GitDesk shows them as one change and can squash them into one commit.
@@ -157,11 +157,13 @@ GitDesk stores no password or token of its own. The sign-in lives in Git’s cre
 ### GitHub
 
 - See open pull requests for the repository, check one out, and open it on GitHub. Pull requests from forks are checked out too.
+- **Create pull request** (<kbd>Ctrl</kbd>+<kbd>R</kbd>), or **Preview pull request** on the current branch in Branches, shows everything the branch would bring into the repository’s default branch, as one diff with the number of commits. **Create pull request** there opens GitHub’s form.
 - See each pull request’s checks, with passed, failed and other results counted, and re-run failed workflow jobs.
 - Publish a local repository to your GitHub account as a private repository.
+- When GitHub protects the branch you are on, so that a push straight to it may be refused, GitDesk says so above **Commit** and offers **New branch**. It also warns when commits to the branch must be signed and Git is not set to sign them. When the repository’s rulesets ask for a commit message or email of a certain form, **Commit** stays off and the rule is shown until the commit follows it. Rulesets your account may bypass are left out.
 - Open the repository, a branch, a commit or a new issue on GitHub.
 - GitDesk tells you when checks fail on one of your open pull requests, and when someone approves, comments on or asks for changes to one. It looks every two minutes at the github.com repository it has open. While GitDesk is in front, the news goes to the status bar; otherwise it comes as a desktop notification. Turn this off in **Settings → Integrations**. On macOS the notification names Script Editor as its sender, and on Linux it needs `notify-send`.
-- Turn on **GitHub links** in **Settings → Integrations** to have github.com’s **Open with GitHub Desktop** buttons open GitDesk. A link to a repository in your list opens it, then fetches and switches to the linked branch or selects the linked pull request. A link to any other repository fills in the clone form. GitHub Desktop takes these links back each time it starts, and GitDesk takes them again each time it starts while the setting is on. Turning it off hands them back to the app that had them before.
+- github.com’s **Open with GitHub Desktop** buttons open GitDesk. A link to a repository in your list opens it, then fetches and switches to the linked branch or selects the linked pull request. A link to any other repository fills in the clone form. GitHub Desktop takes these links back each time it starts, and GitDesk takes them again each time it starts. Turn off **GitHub links** in **Settings → Integrations** to hand them back to the app that had them before.
 - GitHub Enterprise repositories are listed through the [GitHub CLI](https://cli.github.com/). Run `gh auth login --hostname <your host>` to connect one.
 
 ### Claude
@@ -176,8 +178,8 @@ GitDesk can ask Claude for help once you add an Anthropic API key in **Settings 
 
 - Fetch, pull, push and clone show Git’s progress in the status bar while they run. GitDesk also fetches every ten minutes while nothing else is running, without asking for a password.
 - When GitHub refuses a push because your account cannot write to the repository, GitDesk offers to fork it: the fork becomes `origin`, the original stays as `upstream`, and your branch is pushed to the fork.
-- Drop a folder on the window to open it, or run `gitdesk <folder>` in a terminal; `gitdesk` alone opens the folder you are in on macOS. `gitdesk https://github.com/<owner>/<repository>` opens that repository as a link would. The Windows installer puts `gitdesk` on your PATH (open a new terminal after installing), the macOS package puts it in `/usr/local/bin`, and the Linux packages in `/usr/bin`.
-- **Create new** can start a repository with a README, a `.gitignore` for its language and a license. The files are left in Changes for you to read and commit.
+- Drop a folder on the window to open it, or run `gitdesk <folder>` in a terminal; `gitdesk` alone opens the folder you are in on macOS. `gitdesk https://github.com/<owner>/<repository>` opens that repository as a link would. A link or command reaches the GitDesk window that is already open instead of starting a second one. The Windows installer puts `gitdesk` on your PATH (open a new terminal after installing), the macOS package puts it in `/usr/local/bin`, and the Linux packages in `/usr/bin`.
+- **Create new** can start a repository with a README, any of GitHub’s `.gitignore` templates and any license GitHub offers, filled in with the year and your Git name. Choose **Make the first commit** to commit them, or leave them in Changes to read first. The lists come from GitHub and need a connection, not a sign-in.
 - GitDesk finds the code editors installed on your computer, including Visual Studio Code, Cursor, Windsurf, Zed, Sublime Text, Visual Studio, Xcode, Android Studio and the JetBrains IDEs. Each one gets an **Open in** entry in the file menu and in **Repository actions**. If yours is not listed, choose it in **Settings → Integrations**, where you also pick the editor the **Open in editor** shortcut uses.
 - **Repository actions** opens the repository in a terminal or in your file manager.
 - Choose **Light**, **Dark**, or **System Default** in **Settings → Appearance**.

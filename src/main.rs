@@ -9,6 +9,7 @@ mod git;
 mod github;
 mod icons;
 mod compose;
+mod instance;
 mod links;
 mod notify;
 mod syntax;
@@ -21,6 +22,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
     input::{InputState, TextareaState},
+    slider::{SliderEvent, SliderState},
 };
 use std::{
     collections::HashSet,
@@ -36,11 +38,15 @@ const ADDED: [u32; 2] = [0x1a7a3d, 0x63c48f];
 const REMOVED: [u32; 2] = [0xc04a3a, 0xe88a78];
 const ADDED_ROW: [u32; 2] = [0xe3f2e4, 0x142a1c];
 const REMOVED_ROW: [u32; 2] = [0xfbe9e4, 0x38201d];
-/// Code in a diff: keywords, strings and numbers. Neither green nor red, which mean added
-/// and removed and nothing else.
+/// Code in a diff: keywords, strings, numbers, types, function names and operators. Neither
+/// green nor red, which mean added and removed and nothing else. Each is at least 4.5:1 on an
+/// added or removed row.
 const KEYWORD: [u32; 2] = [0x7a3e9d, 0xc49bea];
 const STRING: [u32; 2] = [0x7a5200, 0xe0b060];
 const NUMBER: [u32; 2] = [0x1b5aa6, 0x7fb2ff];
+const TYPE: [u32; 2] = [0x00727f, 0x56c8d8];
+const FUNCTION: [u32; 2] = [0xa3267a, 0xf08cd0];
+const OPERATOR: [u32; 2] = [0x4d5a6a, 0x9aa8b8];
 /// How long the open repository waits between fetches nobody asked for.
 const BACKGROUND_FETCH: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long GitDesk waits between looks at the user's pull requests, for notifications.
@@ -418,6 +424,12 @@ struct Details {
     patch: views::PatchIndex,
     /// A changed picture, before and after.
     images: [Option<std::sync::Arc<Image>>; 2],
+    /// Their widths and heights.
+    sizes: [Option<(u32, u32)>; 2],
+    /// Where the two differ, once it is asked for.
+    difference: Option<std::sync::Arc<Image>>,
+    /// For a pull request preview: the branch it would go into, and how many commits it brings.
+    pull_request: Option<(String, usize)>,
 }
 
 impl Details {
@@ -445,6 +457,11 @@ impl Details {
         Self {
             title,
             patch: views::PatchIndex::new(&preview),
+            sizes: preview
+                .images
+                .as_ref()
+                .map(|sides| sides.each_ref().map(|side| side.as_deref().and_then(views::dimensions)))
+                .unwrap_or_default(),
             images: preview
                 .images
                 .take()
@@ -542,6 +559,11 @@ struct GitDesk {
     pr_selection: Option<github::PullRequest>,
     pull_requests: Option<git::Result<Vec<github::PullRequest>>>,
     pull_task: Option<Task<()>>,
+    /// The repository and branch whose GitHub rules were last asked for.
+    rules_for: Option<(String, String)>,
+    /// GitHub's rules for that branch, once they have come.
+    rules: Option<BranchCheck>,
+    rules_task: Option<Task<()>>,
     form: Option<Form>,
     /// The editor chosen in Settings. Without one, the first detected editor is the default.
     editor: Option<PathBuf>,
@@ -589,6 +611,16 @@ struct GitDesk {
     whole_file: bool,
     /// The files the repository being created starts with.
     starter: git::Starter,
+    /// GitHub's `.gitignore` templates and licenses for new repositories, once asked for.
+    templates: Option<git::Result<(Vec<String>, Vec<(String, String)>)>>,
+    templates_task: Option<Task<()>>,
+    /// The open menu's scroll, and the entry the arrow keys last moved to.
+    menu_scroll: ScrollHandle,
+    menu_at: Option<usize>,
+    /// How a changed picture is shown, and how far the swipe or onion skin has gone.
+    image_view: views::ImageView,
+    image_slider: Entity<SliderState>,
+    image_task: Option<Task<()>>,
     undo: Option<Undo>,
     /// What the next `mutate` is about to do to the branch, and the commit it starts from.
     undo_pending: Option<(&'static str, String)>,
@@ -656,6 +688,8 @@ impl GitDesk {
         cx.observe(&filter, |_app, _, cx| cx.notify()).detach();
         let message =
             cx.new(|cx| InputState::new(window, cx).placeholder("Summary of these changes"));
+        let image_slider = cx.new(|_| SliderState::new().min(0.).max(100.).default_value(50.));
+        cx.subscribe(&image_slider, |_, _, _: &SliderEvent, cx| cx.notify()).detach();
         let description = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(3)
@@ -799,6 +833,9 @@ impl GitDesk {
             pr_selection: None,
             pull_requests: None,
             pull_task: None,
+            rules_for: None,
+            rules: None,
+            rules_task: None,
             form: None,
             editors: editors::list(editor.as_deref(), &[]),
             editor,
@@ -840,6 +877,13 @@ impl GitDesk {
             whitespace: false,
             whole_file: false,
             starter: git::Starter::default(),
+            templates: None,
+            templates_task: None,
+            image_view: views::ImageView::Sides,
+            image_slider,
+            image_task: None,
+            menu_scroll: ScrollHandle::new(),
+            menu_at: None,
             undo: None,
             undo_pending: None,
             busy: false,
@@ -1161,6 +1205,8 @@ impl GitDesk {
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_scroll = ScrollHandle::new();
+        self.menu_at = None;
         if self.menu.take().is_some() {
             // Closing from inside the menu hands focus back to the button that opened it.
             if self.menu_focus.contains_focused(window, cx)
@@ -1433,6 +1479,7 @@ impl GitDesk {
                         text: patch.trim_start_matches('\n').to_owned(),
                         truncated: output.truncated,
                         images: output.images,
+                        starts: output.starts,
                     },
                 );
                 app.details.commit_body = body;
@@ -2450,9 +2497,15 @@ impl GitDesk {
     }
 
     fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tags = self.repo.as_ref().map(|repo| repo.unpushed_tags.join(", ")).unwrap_or_default();
+        let detail = if tags.is_empty() {
+            "GitDesk will push only the current branch to its configured upstream, or to origin if it is unpublished.".to_owned()
+        } else {
+            format!("GitDesk will push the current branch to its configured upstream, or to origin if it is unpublished, and the tags made here: {tags}.")
+        };
         self.ask(
             "Push the current branch?",
-            "GitDesk will push only the current branch to its configured upstream, or to origin if it is unpublished.",
+            &detail,
             "Push",
             window,
             cx,
@@ -2904,10 +2957,55 @@ impl GitDesk {
         );
     }
 
+    /// Shows a changed picture as `view` asks, working out the difference first if need be.
+    fn show_image_view(&mut self, view: views::ImageView, cx: &mut Context<Self>) {
+        self.image_view = view;
+        cx.notify();
+        let [Some(before), Some(after)] = self.details.images.clone() else {
+            return;
+        };
+        if view != views::ImageView::Difference || self.details.difference.is_some() {
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { (views::difference(&before.bytes, &after.bytes), after) });
+        self.image_task = Some(cx.spawn(async move |view, cx| {
+            let (difference, after) = work.await;
+            let _ = view.update(cx, |app, cx| {
+                // The file shown may have changed while this was worked out.
+                if app.details.images[1].as_ref().is_some_and(|shown| std::sync::Arc::ptr_eq(shown, &after)) {
+                    if difference.is_none() {
+                        app.report("GitDesk could not compare these pictures.", true, cx);
+                    }
+                    app.details.difference = difference;
+                }
+                app.image_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
     fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         // A token or a key is typed as a password is: hidden.
         let secret = matches!(form, Form::Token | Form::ClaudeKey);
         self.starter = git::Starter::default();
+        if matches!(form, Form::NewRepository) && !matches!(self.templates, Some(Ok(_))) && self.templates_task.is_none() {
+            self.templates = None;
+            let session = self.session();
+            let work = cx.background_executor().spawn(async move { github::starters(session.as_ref()) });
+            self.templates_task = Some(cx.spawn(async move |view, cx| {
+                let templates = work.await;
+                let _ = view.update(cx, |app, cx| {
+                    if let Err(error) = &templates {
+                        app.report(format!("Could not load GitHub's templates and licenses. {error}"), true, cx);
+                    }
+                    app.templates = Some(templates);
+                    app.templates_task = None;
+                    cx.notify();
+                });
+            }));
+        }
         self.field.update(cx, |input, cx| {
             input.set_masked(secret, window, cx);
             input.set_value("", window, cx)
@@ -3039,13 +3137,25 @@ impl GitDesk {
         }
         match form {
             Form::NewRepository => {
-                let starter = self.starter;
+                let starter = self.starter.clone();
+                let session = self.session();
                 self.job(
                     "Creating repository…",
                     window,
                     cx,
                     move || {
-                        git::new_repo(Path::new(&b), &a, starter).and_then(|path| git::snapshot(&path))
+                        let (session, parent) = (session.as_ref(), Path::new(&b));
+                        let mut files = Vec::new();
+                        if starter.readme {
+                            files.push(("README.md", format!("# {a}\n")));
+                        }
+                        if let Some(name) = &starter.ignore {
+                            files.push((".gitignore", github::gitignore(session, name)?));
+                        }
+                        if let Some((key, _)) = &starter.license {
+                            files.push(("LICENSE", git::fill_license(&github::license(session, key)?, parent)));
+                        }
+                        git::new_repo(parent, &a, &files, starter.commit).and_then(|path| git::snapshot(&path))
                     },
                     Self::use_repo,
                 )
@@ -3101,12 +3211,9 @@ impl GitDesk {
                 window,
                 cx,
             ),
-            Form::NewTag(commit) => self.command(
-                vec!["tag".into(), "--".into(), a, commit],
-                "Creating tag…",
-                window,
-                cx,
-            ),
+            Form::NewTag(commit) => self.mutate("Creating tag…", window, cx, move |root| {
+                git::create_tag(root, &a, &commit)
+            }),
             Form::NewWorktree => self.mutate("Creating worktree…", window, cx, move |path| {
                 let destination = Path::new(&a);
                 if !destination.is_absolute() || destination.exists() {
@@ -3173,6 +3280,10 @@ impl GitDesk {
         let summary = self.message.read(cx).value();
         if summary.trim().is_empty() {
             self.report("Enter a commit summary.", true, cx);
+            return;
+        }
+        if let Some(broken) = self.rule_breaks(cx).into_iter().next() {
+            self.report(broken, true, cx);
             return;
         }
         let description = self.description.read(cx).value();
@@ -3363,6 +3474,25 @@ fn shortcut<A: Action>(
     });
 }
 
+/// GitHub's rules for the open branch, with the Git settings they are checked against.
+struct BranchCheck {
+    found: github::BranchRules,
+    /// The email Git commits with.
+    email: String,
+    /// Whether Git signs commits.
+    signs: bool,
+}
+
+/// Puts a fix from a commit field's right-click menu in place of the misspelled word.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = gitdesk, no_json)]
+struct FixSpelling {
+    description: bool,
+    start: usize,
+    word: String,
+    fix: String,
+}
+
 fn shortcuts(cx: &mut App, window: AnyWindowHandle, view: &WeakEntity<GitDesk>) {
     shortcut(cx, "secondary-1", ShowChanges, window, view, true, |app, w, cx| {
         app.navigate(Page::Changes, w, cx)
@@ -3382,8 +3512,8 @@ fn shortcuts(cx: &mut App, window: AnyWindowHandle, view: &WeakEntity<GitDesk>) 
     shortcut(cx, "secondary-shift-n", CreateBranch, window, view, true, |app, w, cx| {
         app.open_form(Form::NewBranch(None), w, cx)
     });
-    shortcut(cx, "secondary-r", CreatePullRequest, window, view, true, |app, _, cx| {
-        app.create_pull_request(cx)
+    shortcut(cx, "secondary-r", CreatePullRequest, window, view, true, |app, w, cx| {
+        app.create_pull_request(w, cx)
     });
     shortcut(cx, "secondary-shift-t", FetchRemote, window, view, true, GitDesk::fetch);
     shortcut(cx, "secondary-shift-p", PullCommits, window, view, true, GitDesk::pull);
@@ -3451,26 +3581,41 @@ fn main() {
     }
     // A link arrives as the argument on Windows and Linux, and as an event on macOS. The
     // gitdesk command also takes a github.com address, which it opens as the link would.
-    let (link_sender, link_receiver) = async_channel::unbounded::<String>();
-    let mut path = std::env::args_os().nth(1).map(PathBuf::from);
-    let link = path.as_ref().and_then(|path| path.to_str()).and_then(|text| {
-        if links::is_link(text) {
-            Some(text.to_owned())
-        } else {
-            text.starts_with("https://github.com/").then(|| format!("{}://openRepo/{text}", links::SCHEME))
-        }
-    });
-    if let Some(link) = link {
-        let _ = link_sender.try_send(link);
-        path = None;
+    let arrival = match std::env::args_os().nth(1) {
+        None => instance::Arrival::Show,
+        Some(argument) => match argument.to_str() {
+            Some(text) if links::is_link(text) => instance::Arrival::Link(text.to_owned()),
+            Some(text) if text.starts_with("https://github.com/") => {
+                instance::Arrival::Link(format!("{}://openRepo/{text}", links::SCHEME))
+            }
+            // The GitDesk already running has its own working directory.
+            _ => instance::Arrival::Folder(std::path::absolute(&argument).unwrap_or(argument.into())),
+        },
+    };
+    let settings = config_dir();
+    if settings.as_ref().is_some_and(|dir| instance::hand_over(dir, &arrival)) {
+        return;
     }
+    let (link_sender, link_receiver) = async_channel::unbounded::<instance::Arrival>();
+    if let Some(dir) = &settings {
+        // Without it, each launch opens a window of its own, as before.
+        let _ = instance::listen(dir, link_sender.clone());
+    }
+    let path = match arrival {
+        instance::Arrival::Folder(path) => Some(path),
+        instance::Arrival::Link(link) => {
+            let _ = link_sender.try_send(instance::Arrival::Link(link));
+            None
+        }
+        instance::Arrival::Show => None,
+    };
     // GitDesk attaches its own screen-reader bridge, so GPUI must not attach a second one.
     let application =
         Application::new_inaccessible(gpui_platform::current_platform(false)).with_assets(EmbeddedAssets);
     let sender = link_sender.clone();
     application.on_open_urls(move |links| {
         for link in links {
-            let _ = sender.try_send(link);
+            let _ = sender.try_send(instance::Arrival::Link(link));
         }
     });
     application.run(move |cx| {
@@ -3539,8 +3684,15 @@ fn main() {
                 }
                 app.check_updates(true, cx);
                 cx.spawn_in(window, async move |view, cx| {
-                    while let Ok(link) = link_receiver.recv().await {
-                        let _ = view.update_in(cx, |app, window, cx| app.follow_link(&link, window, cx));
+                    while let Ok(arrival) = link_receiver.recv().await {
+                        let _ = view.update_in(cx, |app, window, cx| {
+                            match arrival {
+                                instance::Arrival::Link(link) => app.follow_link(&link, window, cx),
+                                instance::Arrival::Folder(path) => app.open(path, window, cx),
+                                instance::Arrival::Show => {}
+                            }
+                            window.activate_window();
+                        });
                     }
                 })
                 .detach();
