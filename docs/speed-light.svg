@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="392" viewBox="0 0 720 392" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="title">GitDesk 1.2.0 and GitHub Desktop 3.7.1 on Windows 11</title>
+<desc id="desc">Open a repository: GitDesk 350 ms, GitHub Desktop 570 ms. Switch to History: GitDesk 40 ms, GitHub Desktop 280 ms. Memory once idle: GitDesk 19 MB, GitHub Desktop 142 MB. Shorter is better.</desc>
+<style>.ink{fill:#1f2328}.muted{fill:#59636e}.gd{fill:#0e8a60}.gh{fill:#8c959f}.axis{stroke:#d1d9e0;stroke-width:1;fill:none}.t{font-size:15px;font-weight:600}.s{font-size:13px}.l{font-size:14px}.b{font-weight:600}</style>
+<rect x="0" y="5" width="10" height="10" rx="2" class="gd"/><text x="16" y="15" class="s ink">GitDesk 1.2.0</text>
+<rect x="128" y="5" width="10" height="10" rx="2" class="gh"/><text x="144" y="15" class="s ink">GitHub Desktop 3.7.1</text>
+<text x="718" y="15" text-anchor="end" class="s muted">Windows 11 · shorter is better</text>
+<text x="0" y="59" class="t ink">Open a repository</text>
+<text x="0" y="78" class="s muted">From launch until its changes are on screen</text>
+<path d="M150.5 86V142" class="axis"/>
+<text x="0" y="105" class="l ink">GitDesk</text>
+<path d="M151 90H438.7A4 4 0 0 1 442.7 94V106A4 4 0 0 1 438.7 110H151Z" class="gd"/>
+<text x="450.7" y="105" class="l ink b">350 ms</text>
+<text x="0" y="133" class="l ink">GitHub Desktop</text>
+<path d="M151 118H622.0A4 4 0 0 1 626.0 122V134A4 4 0 0 1 622.0 138H151Z" class="gh"/>
+<text x="634.0" y="133" class="l ink">570 ms</text>
+<text x="0" y="183" class="t ink">Switch to History</text>
+<text x="0" y="202" class="s muted">From the click until the newest commit is on screen</text>
+<path d="M150.5 210V266" class="axis"/>
+<text x="0" y="229" class="l ink">GitDesk</text>
+<path d="M151 214H180.3A4 4 0 0 1 184.3 218V230A4 4 0 0 1 180.3 234H151Z" class="gd"/>
+<text x="192.3" y="229" class="l ink b">40 ms</text>
+<text x="0" y="257" class="l ink">GitHub Desktop</text>
+<path d="M151 242H380.3A4 4 0 0 1 384.3 246V258A4 4 0 0 1 380.3 262H151Z" class="gh"/>
+<text x="392.3" y="257" class="l ink">280 ms</text>
+<text x="0" y="307" class="t ink">Memory once idle</text>
+<text x="0" y="326" class="s muted">Private memory of all its processes, 20 seconds after launch</text>
+<path d="M150.5 334V390" class="axis"/>
+<text x="0" y="353" class="l ink">GitDesk</text>
+<path d="M151 338H210.3A4 4 0 0 1 214.3 342V354A4 4 0 0 1 210.3 358H151Z" class="gd"/>
+<text x="222.3" y="353" class="l ink b">19 MB</text>
+<text x="0" y="381" class="l ink">GitHub Desktop</text>
+<path d="M151 366H620.3A4 4 0 0 1 624.3 370V382A4 4 0 0 1 620.3 386H151Z" class="gh"/>
+<text x="632.3" y="381" class="l ink">142 MB</text>
+</svg>

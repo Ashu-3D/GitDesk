@@ -21,6 +21,31 @@ A fast, native Git client for Windows, macOS and Linux, written in Rust with Zed
 
 GitHub Desktop is a mature, widely used app, and GitDesk follows its layout on purpose. This is how the two compare, checked against GitHub Desktop’s documentation in November 2026.
 
+### Speed and memory
+
+Both apps were measured on the same Windows 11 PC, in a clone of [ComfyUI](https://github.com/Comfy-Org/ComfyUI) with 6,178 commits and 1,303 files. Each time is the median of six launches that followed a warm-up launch.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/speed-light.svg">
+  <img src="docs/speed-dark.svg" alt="Bar chart comparing GitDesk 1.2.0 with GitHub Desktop 3.7.1 on Windows 11. Opening a repository: GitDesk 350 ms, GitHub Desktop 570 ms. Switching to History: GitDesk 40 ms, GitHub Desktop 280 ms. Memory once idle: GitDesk 19 MB, GitHub Desktop 142 MB.">
+</picture>
+
+| | GitDesk 1.2.0 | GitHub Desktop 3.7.1 |
+| --- | --- | --- |
+| Window on screen after launch | 280 ms | 450 ms |
+| Changes on screen after launch | 350 ms | 570 ms |
+| Newest commit on screen after clicking **History** | 40 ms | 280 ms |
+| Memory 20 seconds after launch | 19 MB in 1 process | 142 MB in 4 processes |
+
+How they were measured:
+
+- GitDesk was started with `gitdesk <folder>`. GitHub Desktop, which reopens the repository it had open last, was started on its own. Both were signed in to GitHub.
+- The window time is when Windows first reports a visible window for the app. The other times come from Windows UI Automation, which checks again and again for text the view shows, such as **No local changes**, so each can be a few tens of milliseconds late. **History** was clicked three seconds after the changes appeared.
+- Memory is the private working set of the app and every process it started, as Task Manager shows it, with GitDesk’s own repository open. It is the median of three launches.
+- In GitDesk’s own repository, with 25 commits, the launch times came within 25 ms of these.
+
+Your times will differ with your computer and repository.
+
 ### Where GitDesk goes further
 
 | | GitDesk | GitHub Desktop |
