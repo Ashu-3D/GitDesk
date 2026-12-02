@@ -548,8 +548,153 @@ pub fn fetch_quietly(root: &Path) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// The folders a terminal on macOS searches that an app opened from Finder or the Dock does
+/// not: the system's own list in /etc/paths and /etc/paths.d, and where Homebrew, MacPorts,
+/// pipx, Cargo and GitHub CLI's installer put programs. Without them Git is Apple's, and its
+/// helpers, such as Git LFS, Git Credential Manager and GitHub CLI, are not found at all.
+#[cfg(target_os = "macos")]
+fn usual_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/local/bin",
+        "/opt/local/sbin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    let listed = std::iter::once(PathBuf::from("/etc/paths")).chain(
+        std::fs::read_dir("/etc/paths.d")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path()),
+    );
+    for file in listed {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        folders.extend(text.lines().map(str::trim).filter(|line| line.starts_with('/')).map(PathBuf::from));
+    }
+    if let Some(home) = std::env::home_dir() {
+        folders.extend([".local/bin", ".cargo/bin", "bin"].map(|below| home.join(below)));
+    }
+    folders
+}
+
+/// `first`, followed by every folder of `then` that `first` lacks, keeping only folders that
+/// exist and each once.
+#[cfg(target_os = "macos")]
+fn merged_path(first: &OsStr, then: &[PathBuf]) -> std::ffi::OsString {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for folder in std::env::split_paths(first).chain(then.iter().cloned()) {
+        if folder.is_absolute() && !folders.contains(&folder) && folder.is_dir() {
+            folders.push(folder);
+        }
+    }
+    std::env::join_paths(folders).unwrap_or_else(|_| first.to_owned())
+}
+
+/// An app opened from Finder, the Dock or `open` starts with launchd's short `PATH`, not the
+/// one the user's shell sets. A terminal sets `TERM`, and its `PATH` is left as it is.
+#[cfg(target_os = "macos")]
+fn opened_outside_terminal() -> bool {
+    std::env::var_os("TERM").is_none()
+}
+
+/// Widens `PATH` with the usual folders that it lacks, ahead of the system's own, as a
+/// terminal orders them. Then asks the user's login shell for the `PATH` it sets, in the
+/// background, for the programs GitDesk starts from then on.
+///
+/// # Safety
+/// Sets an environment variable, so it must run before any other thread starts.
+#[cfg(target_os = "macos")]
+pub unsafe fn widen_path() {
+    if !opened_outside_terminal() {
+        return;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let usual = usual_folders();
+    let mut ahead = std::ffi::OsString::new();
+    for folder in usual.iter().filter(|folder| folder.is_dir()) {
+        if std::env::split_paths(&current).all(|known| &known != folder) {
+            if !ahead.is_empty() {
+                ahead.push(":");
+            }
+            ahead.push(folder);
+        }
+    }
+    let widened = if ahead.is_empty() {
+        current
+    } else if current.is_empty() {
+        ahead
+    } else {
+        ahead.push(":");
+        ahead.push(&current);
+        ahead
+    };
+    unsafe { std::env::set_var("PATH", &widened) };
+    std::thread::spawn(move || {
+        if let Some(shell) = login_shell_path() {
+            let _ = SHELL_PATH.set(merged_path(&shell, &std::env::split_paths(&widened).collect::<Vec<_>>()));
+        }
+    });
+}
+
+/// `PATH` as the user's login shell sets it, once it has answered.
+#[cfg(target_os = "macos")]
+static SHELL_PATH: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+
+/// Runs the user's shell as a terminal would, interactive and logged in, and reads the `PATH`
+/// it ends up with. A shell that takes longer than five seconds is stopped and ignored.
+#[cfg(target_os = "macos")]
+fn login_shell_path() -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    const MARK: &str = "__GITDESK_PATH__";
+    let shell = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute())?;
+    let mut command = Command::new(shell);
+    command
+        .args(["-l", "-i", "-c", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .current_dir(std::env::home_dir().unwrap_or_else(std::env::temp_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().ok()?;
+    let id = child.id();
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = Command::new("kill").args(["-9", "--", &format!("-{id}")]).status();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let bytes = reader.join().ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let path = text.split(MARK).nth(1)?.trim();
+    (!path.is_empty()).then(|| std::ffi::OsString::from_vec(path.as_bytes().to_vec()))
+}
+
 pub fn process(program: &str, directory: &Path) -> Command {
     let mut command = Command::new(program);
+    #[cfg(target_os = "macos")]
+    if let Some(path) = SHELL_PATH.get() {
+        // Programs are then looked up on this `PATH`, as well as starting with it.
+        command.env("PATH", path);
+    }
     command.current_dir(directory).stdin(Stdio::null());
     if program == "git" {
         // Reading status must not take the index lock from a Git command running in a terminal.
@@ -2928,5 +3073,17 @@ mod changed_files_tests {
                 staged: true
             })
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_path {
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_shell_path_comes_first_and_each_folder_once() {
+        let then = ["/usr/bin", "/no/such/folder", "/bin", "relative"].map(PathBuf::from);
+        let merged = super::merged_path(std::ffi::OsStr::new("/bin:/usr/bin:/bin"), &then);
+        assert_eq!(merged, "/bin:/usr/bin");
     }
 }

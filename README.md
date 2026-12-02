@@ -92,6 +92,8 @@ Download the installer matching your operating system and processor from the [la
 | macOS | Open the `.pkg` for Apple silicon (ARM64) or Intel (x86-64) and follow Installer. | Open **GitDesk** in Applications or Spotlight. To pin it, use **Options → Keep in Dock** on its Dock icon. |
 | Linux | Open the `.deb` (Debian/Ubuntu), `.rpm` (Fedora), or `.pkg.tar.zst` (Arch Linux) in your package installer. Choose x86-64 or ARM64 to match your machine. | Find **GitDesk** in the applications menu. GNOME and KDE offer pinning from the launcher. |
 
+On macOS, the installer is not notarized yet, so macOS stops it the first time. Open **System Settings → Privacy & Security** and choose **Open Anyway** beside the message about GitDesk, then open the installer again. The installer also adds the `gitdesk` command to `/usr/local/bin`.
+
 Linux packages can also be installed from the download directory with `sudo apt install ./gitdesk-linux-x86_64.deb`, `sudo dnf install ./gitdesk-linux-x86_64.rpm`, or `sudo pacman -U ./gitdesk-linux-x86_64.pkg.tar.zst`. On ARM64, use the file with `arm64` in its name. Linux packages target glibc 2.39 or newer.
 
 ### Verify your download
@@ -110,7 +112,7 @@ Each release also includes `SHA256SUMS.txt` and the signature bundle, `gitdesk.s
 
 The first time GitDesk opens, it asks you to sign in to GitHub. The account lists your pull requests, their checks and your repositories, and publishes new repositories.
 
-- **Sign in with your browser** asks Git’s credential manager to sign you in. Git for Windows includes Git Credential Manager, which opens GitHub’s sign-in page. If you are already signed in for `git push`, GitDesk uses that sign-in without asking.
+- **Sign in with your browser** asks Git’s credential manager to sign you in. Git for Windows includes Git Credential Manager, which opens GitHub’s sign-in page. If you are already signed in for `git push`, GitDesk uses that sign-in without asking. On macOS, Git keeps its sign-ins in the keychain, which cannot open GitHub’s sign-in page by itself. Install Git Credential Manager with `brew install --cask git-credential-manager`, or sign in to the GitHub CLI with `gh auth login`. GitDesk uses either one.
 - **Use a token…** accepts a [personal access token](https://github.com/settings/tokens) with the `repo` scope. Use it where no credential manager can open a browser. GitDesk checks the token with GitHub and hands it to Git’s credential helper.
 - **Skip for now** opens GitDesk without an account. Local repositories and other Git hosts work without signing in. Sign in later from **Settings → Accounts**.
 
@@ -224,6 +226,10 @@ Use <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd> on macOS.
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> / <kbd>Ctrl</kbd>+<kbd>`</kbd> | Open in editor / terminal |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> | Show in file manager / View on GitHub |
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
+
+On macOS, <kbd>Cmd</kbd>+<kbd>W</kbd> and the window’s close button hide GitDesk and keep it running, and its Dock icon brings the window back. <kbd>Cmd</kbd>+<kbd>Q</kbd> quits, <kbd>Cmd</kbd>+<kbd>M</kbd> minimizes, and <kbd>Cmd</kbd>+<kbd>H</kbd> hides GitDesk.
+
+GitDesk opened from Finder or the Dock uses the programs your login shell finds, such as Homebrew’s Git, Git LFS, the GitHub CLI and Git hooks’ tools.
 
 ## Updates
 

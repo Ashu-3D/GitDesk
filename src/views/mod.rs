@@ -572,7 +572,7 @@ fn file_menu(
     }));
     let reveal = path.clone();
     menu.push(None);
-    menu.push(entry("Show in file manager", move |app, w, cx| {
+    menu.push(entry(REVEAL, move |app, w, cx| {
         app.reveal(Some(reveal.clone()), w, cx)
     }));
     if file.work_tree == 'D' || file.index == 'D' {
@@ -1135,6 +1135,13 @@ impl Render for GitDesk {
         crate::accessibility::frame(layout)
     }
 }
+
+/// What showing a file in its folder is called on this system.
+pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Show in file manager"
+};
 
 fn words(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).into()).collect()

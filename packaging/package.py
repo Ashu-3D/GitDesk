@@ -97,7 +97,9 @@ def windows(binary, arch, version):
 def macos(binary, arch, version, notices):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        app = work / "GitDesk.app"
+        # The application sits alone in the package's root, so the package can be analysed.
+        root = work / "root"
+        app = root / "GitDesk.app"
         contents = app / "Contents"
         executable = contents / "MacOS/gitdesk"
         resources = contents / "Resources"
@@ -132,7 +134,12 @@ def macos(binary, arch, version, notices):
                     "CFBundleURLName": "GitHub Desktop links",
                     "CFBundleURLSchemes": ["x-github-client"],
                 }],
+                "CFBundleInfoDictionaryVersion": "6.0",
+                "CFBundleDevelopmentRegion": "en",
+                "NSHumanReadableCopyright": "Copyright © GitDesk contributors. MIT License.",
                 "NSHighResolutionCapable": True,
+                # Lets a Mac with two graphics processors stay on the integrated one.
+                "NSSupportsAutomaticGraphicsSwitching": True,
             }, info)
         identity = os.environ.get("MACOS_SIGNING_IDENTITY")
         if identity:
@@ -147,9 +154,20 @@ def macos(binary, arch, version, notices):
             "#!/bin/sh\nmkdir -p /usr/local/bin\ncat > /usr/local/bin/gitdesk <<'EOF'\n"
             + MACOS_COMMAND + "EOF\nchmod 755 /usr/local/bin/gitdesk\n", encoding="utf-8")
         (scripts / "postinstall").chmod(0o755)
+        # Installer otherwise updates whatever copy of GitDesk it finds first, such as one in
+        # Downloads or a build folder, and leaves the copy in Applications as it was.
+        components = work / "components.plist"
+        run("pkgbuild", "--analyze", "--root", root, components)
+        with components.open("rb") as file:
+            bundles = plistlib.load(file)
+        for bundle in bundles:
+            bundle["BundleIsRelocatable"] = False
+        with components.open("wb") as file:
+            plistlib.dump(bundles, file)
         component = work / "GitDesk.pkg"
-        run("pkgbuild", "--component", app, "--install-location", "/Applications",
-            "--scripts", scripts, "--identifier", APP_ID, "--version", version, component)
+        run("pkgbuild", "--root", root, "--component-plist", components,
+            "--install-location", "/Applications", "--scripts", scripts,
+            "--identifier", APP_ID, "--version", version, component)
         package = DIST / f"gitdesk-macos-{arch}.pkg"
         installer_identity = os.environ.get("MACOS_INSTALLER_IDENTITY")
         signing = ["--sign", installer_identity] if installer_identity else []

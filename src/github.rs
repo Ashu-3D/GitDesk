@@ -12,7 +12,12 @@ const HOST: &str = "github.com";
 const API: &str = "https://api.github.com";
 
 pub const SIGNED_OUT: &str = "Sign in to GitHub to use this.";
-const NO_HELPER: &str = "Git has no credential helper that can sign in to GitHub on this computer. Install Git Credential Manager, or sign in with a token.";
+const NO_HELPER: &str = if cfg!(target_os = "macos") {
+    // macOS's own helper, osxkeychain, keeps a sign-in but cannot make one.
+    "Git's credential helper on this Mac, the keychain, cannot sign in to GitHub by itself. Install Git Credential Manager with `brew install --cask git-credential-manager`, or run `gh auth login` in Terminal, then sign in again. Or sign in with a token."
+} else {
+    "Git has no credential helper that can sign in to GitHub on this computer. Install Git Credential Manager, or sign in with a token."
+};
 
 /// Where a sign-in is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +109,11 @@ pub fn session(directory: &Path) -> Option<Session> {
             source: Source::Git,
         });
     }
+    cli_session(directory)
+}
+
+/// GitHub CLI's sign-in, when it has one.
+fn cli_session(directory: &Path) -> Option<Session> {
     let token = git::run("gh", directory, &["auth", "token", "--hostname", HOST]).ok()?;
     let token = token.trim();
     (!token.is_empty()).then(|| Session {
@@ -116,14 +126,14 @@ pub fn session(directory: &Path) -> Option<Session> {
 /// Credential Manager, opens its own browser window. The credential it returns is checked
 /// with GitHub and then confirmed to Git, which is what makes the helper keep it.
 pub fn sign_in(directory: &Path) -> Result<(Session, Profile)> {
-    let reply = credential(directory, "fill", &[], true).map_err(|error| {
-        if error.contains("terminal prompts disabled") {
-            NO_HELPER.to_owned()
-        } else {
-            format!("The sign-in did not finish. {error}")
-        }
-    })?;
-    let token = field(&reply, "password").ok_or(NO_HELPER)?;
+    let reply = match credential(directory, "fill", &[], true) {
+        Ok(reply) => reply,
+        Err(error) if error.contains("terminal prompts disabled") => return cli_or_no_helper(directory),
+        Err(error) => return Err(format!("The sign-in did not finish. {error}")),
+    };
+    let Some(token) = field(&reply, "password") else {
+        return cli_or_no_helper(directory);
+    };
     let session = Session {
         token: token.to_owned(),
         source: Source::Git,
@@ -152,6 +162,14 @@ pub fn sign_in(directory: &Path) -> Result<(Session, Profile)> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// When Git's helper cannot sign in, as macOS's keychain cannot, GitHub CLI's sign-in is used
+/// if it has one.
+fn cli_or_no_helper(directory: &Path) -> Result<(Session, Profile)> {
+    let session = cli_session(directory).ok_or(NO_HELPER)?;
+    let profile = profile(&session)?;
+    Ok((session, profile))
 }
 
 /// Signs in with a personal access token, kept by Git's credential helper from then on.

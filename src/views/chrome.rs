@@ -535,7 +535,7 @@ impl GitDesk {
                 }
                 entries.extend([
                     entry("Open in terminal", |app, w, cx| app.open_terminal(w, cx)),
-                    entry("Show in file manager", |app, w, cx| app.reveal(None, w, cx)),
+                    entry(REVEAL, |app, w, cx| app.reveal(None, w, cx)),
                     None,
                     entry("Open another folder", |app, w, cx| app.choose_folder(w, cx)),
                 ]);
@@ -1189,7 +1189,7 @@ impl GitDesk {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.external("Opening file manager…", window, cx, move |root| {
+        self.external(if cfg!(target_os = "macos") { "Opening Finder…" } else { "Opening file manager…" }, window, cx, move |root| {
             match file.map(|file| root.join(file)) {
                 Some(path) if path.exists() => reveal_local(&path),
                 Some(path) => open_local(path.parent().unwrap_or(root)),

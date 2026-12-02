@@ -3400,7 +3400,13 @@ actions!(
         OpenTerminal,
         ShowInFileManager,
         ViewOnGitHub,
-        Quit
+        Quit,
+        HideApp,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        CloseWindow
     ]
 );
 
@@ -3418,12 +3424,39 @@ fn bisect_step(root: &Path, args: &[&str]) -> git::Result<String> {
     Ok(format!("Now testing {tested}"))
 }
 
+/// Runs `act` on GitDesk's window, which is the only one.
+fn on_window(cx: &mut App, act: impl FnOnce(&mut Window, &mut App)) {
+    if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        let _ = window.update(cx, |_, window, cx| act(window, cx));
+    }
+}
+
 /// The menu bar. macOS shows it; elsewhere the same commands live in the window.
 fn menus(cx: &mut App) {
     use gpui_component::input;
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &Minimize, cx| on_window(cx, |window, _| window.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| on_window(cx, |window, _| window.zoom_window()));
+    // Closing the window keeps GitDesk running, as a Mac app does; its Dock icon brings the
+    // window back. Elsewhere, closing the window quits.
+    cx.on_action(|_: &CloseWindow, cx| {
+        if cfg!(target_os = "macos") {
+            cx.hide();
+        } else {
+            on_window(cx, |window, _| window.remove_window());
+        }
+    });
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+    ]);
     cx.set_menus(vec![
         Menu {
             name: "GitDesk".into(),
@@ -3432,6 +3465,10 @@ fn menus(cx: &mut App) {
                 MenuItem::action("Settings…", ShowSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide GitDesk", HideApp),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
                 MenuItem::action("Quit GitDesk", Quit),
             ],
@@ -3470,7 +3507,10 @@ fn menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Open in Editor", OpenEditor),
                 MenuItem::action("Open in Terminal", OpenTerminal),
-                MenuItem::action("Show in File Manager", ShowInFileManager),
+                MenuItem::action(
+                    if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in File Manager" },
+                    ShowInFileManager,
+                ),
                 MenuItem::action("View on GitHub", ViewOnGitHub),
             ],
         },
@@ -3480,6 +3520,16 @@ fn menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("New Branch…", CreateBranch),
                 MenuItem::action("Create Pull Request", CreatePullRequest),
+            ],
+        },
+        Menu {
+            name: "Window".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Minimize", Minimize),
+                MenuItem::action("Zoom", Zoom),
+                MenuItem::separator(),
+                MenuItem::action("Close Window", CloseWindow),
             ],
         },
     ]);
@@ -3616,9 +3666,19 @@ fn main() {
             &windows::core::HSTRING::from(APP_ID),
         );
     }
+    // Before any thread starts: an app opened from Finder or the Dock would otherwise not
+    // find Homebrew's Git, Git LFS, Git Credential Manager or GitHub CLI.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        git::widen_path();
+    }
     // A link arrives as the argument on Windows and Linux, and as an event on macOS. The
     // gitdesk command also takes a github.com address, which it opens as the link would.
-    let arrival = match std::env::args_os().nth(1) {
+    // Older macOS hands an app opened from Finder a `-psn_` process serial number.
+    let argument = std::env::args_os()
+        .skip(1)
+        .find(|argument| !argument.to_string_lossy().starts_with("-psn_"));
+    let arrival = match argument {
         None => instance::Arrival::Show,
         Some(argument) => match argument.to_str() {
             Some(text) if links::is_link(text) => instance::Arrival::Link(text.to_owned()),
@@ -3652,6 +3712,12 @@ fn main() {
     let application =
         Application::new_inaccessible(gpui_platform::current_platform(false)).with_assets(EmbeddedAssets);
     let sender = link_sender.clone();
+    // Clicking the Dock icon brings the window back, from the Dock too if it was minimized.
+    application.on_reopen(|cx| {
+        if let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+    });
     application.on_open_urls(move |links| {
         for link in links {
             let _ = sender.try_send(instance::Arrival::Link(link));
@@ -3742,6 +3808,12 @@ fn main() {
             });
             shortcuts(cx, window.window_handle(), &view.downgrade());
             menus(cx);
+            // The close button hides GitDesk rather than quitting it, as Cmd-W does.
+            #[cfg(target_os = "macos")]
+            window.on_window_should_close(cx, |_, cx| {
+                cx.hide();
+                false
+            });
             if hidden {
                 window.activate_window();
             }

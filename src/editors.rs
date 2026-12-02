@@ -3,7 +3,6 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
 };
 
@@ -93,6 +92,14 @@ const KNOWN: &[Known] = &[
     jetbrains!("Rider", "rider"),
     jetbrains!("PhpStorm", "phpstorm"),
     jetbrains!("RubyMine", "rubymine"),
+    // The free editions' and some Toolbox installs' macOS application names.
+    ("IntelliJ IDEA", "", &[], "IntelliJ IDEA CE"),
+    ("IntelliJ IDEA", "", &[], "IntelliJ IDEA Ultimate"),
+    ("PyCharm", "", &[], "PyCharm CE"),
+    ("PyCharm", "", &[], "PyCharm Community Edition"),
+    ("PyCharm", "", &[], "PyCharm Professional Edition"),
+    ("Nova", "nova", &[], "Nova"),
+    ("BBEdit", "bbedit", &[], "BBEdit"),
 ];
 
 /// The match for `pattern` below `root` whose folder name sorts last, which is the newest
@@ -192,11 +199,14 @@ pub fn list(chosen: Option<&Path>, found: &[Editor]) -> Rc<[Editor]> {
 pub fn open(editor: &Path, directory: &Path, target: &Path) -> Result<(), String> {
     let is = |extension: &str| editor.extension().is_some_and(|found| found == extension);
     let mut command = if cfg!(target_os = "macos") && is("app") {
-        let mut open = Command::new("open");
+        let mut open = crate::git::process("open", directory);
         open.arg("-a").arg(editor);
         open
+    } else if cfg!(target_os = "macos") {
+        // Found on the PATH the user's shell sets, as `code` or `zed` is.
+        crate::git::process(&editor.to_string_lossy(), directory)
     } else {
-        Command::new(editor)
+        std::process::Command::new(editor)
     };
     #[cfg(windows)]
     if is("cmd") || is("bat") {
