@@ -593,7 +593,6 @@ struct GitDesk {
     split: bool,
     compact_split: bool,
     more_commit: bool,
-    show_repo_actions: bool,
     /// The File actions or Commit actions menu that is open, by its button's id.
     menu: Option<&'static str>,
     /// Focus of the open menu's list, and where focus goes back to when the menu closes.
@@ -865,7 +864,6 @@ impl GitDesk {
             split: true,
             compact_split: false,
             more_commit: false,
-            show_repo_actions: false,
             menu: None,
             menu_focus,
             menu_return: None,
@@ -1230,7 +1228,6 @@ impl GitDesk {
             self.commit_scroll = UniformListScrollHandle::new();
             self.load_avatars(window, cx);
         }
-        self.show_repo_actions = false;
         self.menu = None;
         if page == Page::Settings && self.settings_tab == SettingsTab::Accounts {
             self.refresh_accounts(cx);
@@ -1786,7 +1783,27 @@ impl GitDesk {
         .detach();
     }
 
-    fn open(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.exists() {
+            // Git alone would report only that the directory name is invalid. Say what
+            // happened and offer the way out of a list entry that has rotted.
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            let listed = path.clone();
+            self.report(format!("{name} is not on this disk any more."), true, cx);
+            self.ask(
+                &format!("Remove {name} from the list of repositories?"),
+                "The folder no longer exists. Only the list entry goes; nothing on disk changes.",
+                "Remove",
+                window,
+                cx,
+                move |app, _, cx| app.remove_recent(&listed, cx),
+            );
+            return;
+        }
         self.job(
             "Opening repository…",
             window,
@@ -2036,10 +2053,15 @@ impl GitDesk {
                     if let Some(meter) = &mut app.meter {
                         if changed && let Some(percent) = percent {
                             // Git counts each phase from zero again; the fill starts over
-                            // with it instead of running backwards.
-                            let reached = meter.fill.map_or(0, |(_, to, _)| to);
-                            let from = if percent < reached { 0 } else { reached };
-                            meter.fill = Some((from, percent, Instant::now()));
+                            // with it instead of running backwards. The figure the fill
+                            // already sits on is no news: restarting its ease there would
+                            // only hold frames for a motion that never leaves the spot.
+                            let same = meter.fill.is_some_and(|(_, to, _)| to == percent);
+                            if !same {
+                                let reached = meter.fill.map_or(0, |(_, to, _)| to);
+                                let from = if percent < reached { 0 } else { reached };
+                                meter.fill = Some((from, percent, Instant::now()));
+                            }
                         }
                         moving = meter.moving();
                     }
@@ -2308,7 +2330,7 @@ impl GitDesk {
     }
 
     /// Opens the folder dropped on the window, or the folder of a dropped file.
-    fn open_dropped(&mut self, paths: &[PathBuf], window: &Window, cx: &mut Context<Self>) {
+    fn open_dropped(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = paths.first() else {
             return;
         };

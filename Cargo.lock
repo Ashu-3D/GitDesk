@@ -1873,6 +1873,7 @@ dependencies = [
  "accesskit_unix",
  "accesskit_windows 0.35.2",
  "async-channel",
+ "gpui-base",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
